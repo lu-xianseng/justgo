@@ -2,10 +2,137 @@
 # coding=utf-8
 # @Time     :2025/8/21 17:30
 # @Author   :luye
+"""配置中心：所有可调项统一在 config.ini，并区分「运行前」与「运行时」。
+
+## 两类配置（阶段）
+
+- **运行前（startup）**：导入框架时就被读成模块级常量 / 决定进程级状态，
+  例如产物目录、日志 sink、浏览器可执行文件路径、allure/ffmpeg 工具路径。
+  这类项在 conftest.py 里赋值**不生效**，必须改 `<项目根>/config.ini`
+  （或环境变量），且改完要重启进程。
+
+- **运行时（runtime）**：每次使用都现读 `config.<节>.<项>`，因此可以在
+  conftest.py 顶部或用例里直接赋值，下一次调用立即生效：
+      from just_go.config import config
+      config.api.timeout = 60
+      config.image.threshold = 0.8
+
+  例外：`config.run.*` 虽然也是现读，但只在**用例启动浏览器/录屏时**读取，
+  已经打开的浏览器不会因中途改值而重建——等价于「下一个用例起生效」。
+
+`CONFIG_SPEC` 是唯一的配置清单：每项声明所属节、类型、阶段与说明。
+新增配置项时先加到这里，`CONFIG_SPEC` 也是文档（docs/reference.md 与
+`config.describe()`）的来源。
+"""
+
 import os
 import shutil
 from configparser import ConfigParser, SectionProxy
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+
+# 阶段常量
+STARTUP = "startup"
+RUNTIME = "runtime"
+
+#: 配置项清单：(节, 项) -> (类型, 缺省值, 阶段, 说明)
+#: 类型用 "str" / "bool" / "int" / "float"；缺省值与 config.ini 保持一致。
+CONFIG_SPEC: Dict[Tuple[str, str], Tuple[str, Any, str, str]] = {
+    # ---- [framework] ----
+    ("framework", "browser_path"): (
+        "str", "", STARTUP, "浏览器可执行文件路径（留空用 Playwright 自带浏览器）"
+    ),
+    ("framework", "log_path"): ("str", "logs", STARTUP, "日志目录名（相对测试项目根）"),
+    ("framework", "report_path"): ("str", "reports", STARTUP, "报告目录名（相对测试项目根）"),
+    ("framework", "cache_path"): ("str", "cache", STARTUP, "缓存目录名（相对测试项目根）"),
+    ("framework", "allure_path"): (
+        "str", "", STARTUP, "allure 路径（留空自动查找 PATH → ~/.just-go/allure/*/bin）"
+    ),
+    ("framework", "ffmpeg_path"): (
+        "str", "", STARTUP, "ffmpeg 路径（留空自动查找 PATH → ~/.just-go/ffmpeg）"
+    ),
+    ("framework", "report_name"): ("str", "", RUNTIME, "报告标题（缺省=被测项目名）"),
+    ("framework", "report_language"): ("str", "zh", RUNTIME, "报告语言（allure >= 2.30）"),
+    ("framework", "allure_install_version"): (
+        "str", "2.30.0", STARTUP, "just-go install allure 未指定版本时安装的版本"
+    ),
+    # ---- [run] ----
+    ("run", "slow_time"): (
+        "int", 500, RUNTIME, "操作慢速等待毫秒数（启动浏览器时读取，下个用例起生效）"
+    ),
+    ("run", "show_browser"): (
+        "bool", True, RUNTIME, "True 显示窗口 / False 无头（启动浏览器时读取）"
+    ),
+    ("run", "browser_type"): ("str", "chromium", RUNTIME, "chromium / firefox / webkit"),
+    ("run", "storage_state"): (
+        "str", "", RUNTIME, "登录态文件路径，留空不启用（启动浏览器时读取）"
+    ),
+    # ---- [log] ----
+    ("log", "format"): (
+        "str",
+        "{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {extra[case]}- {message}",
+        STARTUP,
+        "日志格式（loguru 占位符）",
+    ),
+    ("log", "console_level"): ("str", "DEBUG", STARTUP, "控制台日志级别"),
+    ("log", "file_level"): ("str", "INFO", STARTUP, "文件日志级别"),
+    ("log", "rotation"): ("str", "10 MB", STARTUP, "单文件大小上限（loguru rotation）"),
+    ("log", "retention"): ("str", "7 days", STARTUP, "日志保留时长（loguru retention）"),
+    ("log", "max_value_len"): (
+        "int", 60, RUNTIME, "写进日志的单个值最大长度，超出截断"
+    ),
+    # ---- [image] ----
+    ("image", "similarity"): ("float", 1.0, RUNTIME, "find_image 默认相似度门槛"),
+    ("image", "retries"): ("int", 0, RUNTIME, "find_image 默认重试次数"),
+    ("image", "retry_interval"): ("int", 1000, RUNTIME, "find_image 默认重试间隔（毫秒）"),
+    ("image", "timeout"): ("float", 10, RUNTIME, "wait_image 默认最长等待秒数"),
+    ("image", "interval"): ("float", 0.5, RUNTIME, "wait_image 默认轮询间隔秒数"),
+    ("image", "assert_timeout"): ("float", 3, RUNTIME, "assert_image 默认等待秒数"),
+    ("image", "grayscale"): ("bool", True, RUNTIME, "是否转灰度匹配"),
+    ("image", "method"): ("str", "ccoeff", RUNTIME, "匹配算法 ccoeff / corr / sqdiff"),
+    ("image", "background"): ("int", 240, RUNTIME, "轮廓/掩码灰度阈值（白底 240）"),
+    ("image", "canvas"): ("int", 900, RUNTIME, "归一化画布边长"),
+    ("image", "padding"): ("int", 20, RUNTIME, "归一化画布留白"),
+    ("image", "fraction"): ("float", 0.05, RUNTIME, "SSIM 最差区域比例"),
+    ("image", "threshold"): ("float", 0.50, RUNTIME, "整图相似度断言门槛（SSIM worst）"),
+    # ---- [api] ----
+    ("api", "timeout"): ("float", 30, RUNTIME, "页面级接口客户端默认超时（秒）"),
+    ("api", "retry_times"): ("int", 0, RUNTIME, "页面级接口网络错误重试次数"),
+    # ---- [http] ----
+    ("http", "timeout"): ("float", 30, RUNTIME, "独立 HTTP 封装默认超时（秒）"),
+    ("http", "retry_times"): ("int", 0, RUNTIME, "独立 HTTP 封装默认重试次数"),
+    ("http", "retry_delay"): ("float", 1.0, RUNTIME, "独立 HTTP 封装重试间隔（秒）"),
+    # ---- [web] ----
+    ("web", "wait_text_timeout"): ("int", 10000, RUNTIME, "wait_for_text 默认等待毫秒数"),
+    # ---- [record] ----
+    ("record", "enabled"): (
+        "bool", False, STARTUP, "是否录屏（pytest.ini 的 --record 优先）"
+    ),
+    ("record", "framerate"): ("int", 10, RUNTIME, "ffmpeg 抓屏帧率"),
+    ("record", "out_type"): ("str", "mp4", RUNTIME, "录屏格式 mp4 / webm"),
+    # ---- [report] ----
+    ("report", "single_mode"): (
+        "bool", True, STARTUP, "报告单文件模式（pytest.ini 的 --report-single-mode 优先）"
+    ),
+}
+
+
+def option_phase(section: str, option: str) -> Optional[str]:
+    """查询配置项属于哪个阶段；未登记返回 None（视为运行时，按“现读”处理）。"""
+    entry = CONFIG_SPEC.get((section, option))
+    return entry[2] if entry else None
+
+
+def _convert(value: Any, kind: str) -> Any:
+    """按 CONFIG_SPEC 声明的类型转换缓存值。"""
+    if kind == "bool":
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in ("true", "1", "yes", "on")
+    if kind == "int":
+        return int(float(str(value).strip()))
+    if kind == "float":
+        return float(str(value).strip())
+    return value
 
 
 class SectionWrapper:
@@ -13,12 +140,17 @@ class SectionWrapper:
 
     支持用户编程式设置：config.run.slow_time = 1000（写入缓存，运行时生效，
     优先于 config.ini 文件值）。可在测试项目 conftest.py 顶部导入赋值。
+
+    阶段约束由 :class:`ConfigWrapper` 在赋值时统一校验。
     """
 
-    def __init__(self, section: SectionProxy):
+    def __init__(self, section: SectionProxy, section_name: str = ""):
         """初始化节包装器并转换布尔值配置项"""
         self._section = section
+        self._name = section_name or section.name
         self._cache: Dict[str, Any] = {}
+        # 被代码（conftest / 用例）赋值过的项，用于提示「启动前项改这里不生效」
+        self._assigned: set = set()
 
         # 预解析所有配置项
         for option in section:
@@ -29,33 +161,38 @@ class SectionWrapper:
         if name.startswith("_"):
             object.__setattr__(self, name, value)
             return
-        self._cache[name] = value
+        # 已解析过的项按声明类型转换，避免 config.image.threshold = "0.8" 之后比较出错
+        spec = CONFIG_SPEC.get((self._name, name))
+        self._cache[name] = _convert(value, spec[0]) if spec else value
+        self._assigned.add(name)
 
     def _parse_and_cache(self, option: str) -> None:
-        """解析配置值并缓存结果"""
-        value = self._section[option].lower()
-        if value == "true":
-            self._cache[option] = True
-        elif value == "false":
-            self._cache[option] = False
-        else:
-            self._cache[option] = self._section[option]
+        """解析配置值并缓存结果（按 CONFIG_SPEC 声明类型转换）"""
+        spec = CONFIG_SPEC.get((self._name, option))
+        self._cache[option] = (
+            _convert(self._section[option], spec[0])
+            if spec
+            else self._section[option]
+        )
 
     def __getattr__(self, name: str) -> Any:
         """获取配置值，支持属性式访问"""
-        if name in self._cache:
-            return self._cache[name]
-
-        # 检查配置项是否存在
-        if name in self._section:
-            self._parse_and_cache(name)
-            return self._cache[name]
-
-        # 配置项不存在，尝试访问SectionProxy的原生属性或方法
+        if name.startswith("_"):
+            raise AttributeError(name)
         try:
-            return getattr(self._section, name)
-        except AttributeError:
-            raise AttributeError(f"配置节 '{self._section.name}' 中没有配置项 '{name}'")
+            cache = object.__getattribute__(self, "_cache")
+        except AttributeError:  # 构造过程中访问，交给普通异常
+            raise AttributeError(name) from None
+        if name in cache:
+            return cache[name]
+
+        section = object.__getattribute__(self, "_section")
+        if name in section:
+            self._parse_and_cache(name)
+            return cache[name]
+
+        # 配置项不存在时给出明确错误，而不是把 SectionProxy 的方法名（如 get）暴露出去
+        raise AttributeError(f"配置节 '{self._name}' 中没有配置项 '{name}'")
 
 
 class ConfigWrapper:
@@ -68,22 +205,56 @@ class ConfigWrapper:
 
         # 为每个节创建SectionWrapper
         for section in config.sections():
-            self._sections[section] = SectionWrapper(config[section])
+            self._sections[section] = SectionWrapper(config[section], section)
 
     def __getattr__(self, name: str) -> SectionWrapper:
         """获取配置节，支持属性式访问"""
-        if name in self._sections:
-            return self._sections[name]
+        sections = self.__dict__.get("_sections", {})
+        if name in sections:
+            return sections[name]
 
-        # 尝试访问ConfigParser的原生属性或方法
-        try:
-            return getattr(self._config, name)
-        except AttributeError:
-            raise AttributeError(f"配置中没有节 '{name}'")
+        # 配置节不存在时给出明确错误（不再回落到 ConfigParser 的同名属性/方法）
+        raise AttributeError(f"配置中没有节 '{name}'")
 
     def get_section(self, section_name: str) -> Optional[SectionWrapper]:
         """获取指定名称的配置节，不存在时返回None"""
         return self._sections.get(section_name)
+
+    def describe(self, section: Optional[str] = None) -> str:
+        """按节输出配置项的类型 / 阶段 / 当前值 / 说明。
+
+        - 框架已登记的项（CONFIG_SPEC）带类型与阶段；
+        - 测试项目在 config.ini 里自定义的节/项也会列出，标为 custom（不做类型转换）；
+        - 传 section 时只看该节，节不存在返回空串。
+        """
+        lines = []
+        for (sec, option), (kind, default, phase, desc) in sorted(CONFIG_SPEC.items()):
+            if section and sec != section:
+                continue
+            wrapper = self._sections.get(sec)
+            try:
+                value = getattr(wrapper, option) if wrapper else default
+            except AttributeError:
+                value = default
+            lines.append(
+                f"[{sec}] {option} = {value!r}  ({kind}, {phase})  # {desc}"
+            )
+
+        # 自定义节/项：只出现在项目的 config.ini 里，没有登记类型与阶段
+        for sec, wrapper in sorted(self._sections.items()):
+            if section and sec != section:
+                continue
+            for option in sorted(wrapper._section):
+                if (sec, option) in CONFIG_SPEC:
+                    continue
+                lines.append(
+                    f"[{sec}] {option} = {getattr(wrapper, option)!r}  (custom)  # 项目自定义项"
+                )
+        return "\n".join(lines)
+
+    def has_section(self, section_name: str) -> bool:
+        """该配置节是否已加载（框架默认或项目 config.ini 里定义了任意一项）"""
+        return section_name in self._sections
 
 
 # just_go 包目录：框架自带 configs/、templates/ 都在它下面，
@@ -100,9 +271,38 @@ config_path = os.path.join(FRAMEWORK_ROOT, "configs", "config.ini")
 # 项目差异一律写到 <项目根>/config.ini，只写要改的项，其余沿用框架默认。
 config_parser.read(filenames=config_path, encoding="utf-8")
 project_config_path = os.path.join(ROOTDIR, "config.ini")
-if os.path.isfile(project_config_path):
-    config_parser.read(filenames=project_config_path, encoding="utf-8")
+PROJECT_CONFIG_PATH = project_config_path if os.path.isfile(project_config_path) else ""
+if PROJECT_CONFIG_PATH:
+    config_parser.read(filenames=PROJECT_CONFIG_PATH, encoding="utf-8")
 config = ConfigWrapper(config_parser)
+
+
+def option_was_set_outside_project(section: str, option: str) -> bool:
+    """该配置项是否被代码（conftest / 用例）赋值过，而不是只来自 config.ini。
+
+    启动前项被这样改动不会生效，插件据此给出「改这里没用，请写 config.ini」的提示。
+    """
+    wrapper = config.get_section(section)
+    if wrapper is None:
+        return False
+    return option in wrapper._assigned
+
+
+def warn_if_startup_overridden() -> list:
+    """检查被代码改过的启动前配置项，返回 [(节, 项, 当前值), ...] 供插件打警告。
+
+    运行前项在 import 时已被读成常量（产物目录、日志、工具路径），conftest 里
+    再赋值只改缓存、常量不重算；静默不生效比报错更难排查，所以在会话开始时提示。
+    """
+    overridden = []
+    for section in config._sections.values():
+        for option in section._assigned:
+            if option_phase(section._name, option) == STARTUP:
+                overridden.append(
+                    (section._name, option, getattr(section, option, None))
+                )
+    return overridden
+
 
 # 产物输出根目录：默认跟随测试项目根；发布/CI 场景可通过 JUSTGO_OUTPUT_ROOT 重定向，
 # 指定时按项目名分子目录输出（logs/reports/cache），多个项目互不串扰
@@ -116,11 +316,12 @@ OUTPUT_BASE = (
     os.path.join(OUTPUT_ROOT, PROJECT_NAME) if OUTPUT_ROOT != ROOTDIR else ROOTDIR
 )
 
-# 运行产物（日志/报告/缓存）
+# 运行产物（日志/报告/缓存）——【运行前】配置项，导入时即固定
 TEMP_PATH = os.path.join(OUTPUT_BASE, config.framework.cache_path, "temp")
 LOG_PATH = os.path.join(OUTPUT_BASE, config.framework.log_path)
 TMP_REPORT_PATH = os.path.join(OUTPUT_BASE, config.framework.cache_path, "report")
 REPORT_PATH = os.path.join(OUTPUT_BASE, config.framework.report_path)
+
 
 # allure 工具解析优先级：
 # 1) config.framework.allure_path 为绝对路径 → 直接使用；

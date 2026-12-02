@@ -12,6 +12,7 @@ just-go 命令行入口。
     just-go remove <名称>                取消注册
     just-go run <名称|路径> [pytest参数] 执行指定测试项目的自动化测试
     just-go install [组件]               安装系统级工具（playwright/allure/ffmpeg）
+    just-go config [节]                  查看配置项及阶段（startup/runtime）
 
 """
 import argparse
@@ -26,6 +27,7 @@ import tempfile
 import zipfile
 
 from just_go._internal.settings import FRAMEWORK_ROOT as PACKAGE_ROOT
+from just_go._internal.settings import config
 
 # settings.FRAMEWORK_ROOT 是 just_go 包目录（框架自带 configs/ 就在它下面）；
 # cli 还需要两类路径：
@@ -235,8 +237,9 @@ def _install_playwright() -> int:
 
 
 # 默认锁定的 allure 版本（已验证可用：generate 支持 --single-file，且 2.30+ 恢复
-# --name/--lang 报告标题与语言选项）；版本与框架解耦，用户可随时升级/降级
-DEFAULT_ALLURE_VERSION = "2.30.0"
+# --name/--lang 报告标题与语言选项）；版本与框架解耦，用户可随时升级/降级。
+# 缺省值来自 config.ini 的 framework.allure_install_version（运行前配置项）。
+DEFAULT_ALLURE_VERSION = config.framework.allure_install_version
 
 
 def _install_allure(version: str = None) -> int:
@@ -444,6 +447,33 @@ def cmd_version(_args) -> int:
     return 0
 
 
+def cmd_config(args) -> int:
+    """查看全部配置项：类型、阶段（startup/runtime）、当前值、说明"""
+    section = getattr(args, "section", None)
+    if section and not config.has_section(section):
+        print(f"没有配置节 [{section}]")
+        return 1
+
+    text = config.describe(section)
+    if not text:
+        print(f"没有配置节 [{section}]")
+        return 1
+
+    from just_go._internal.settings import PROJECT_CONFIG_PATH, ROOTDIR
+
+    print(f"测试项目根：{ROOTDIR}")
+    print(
+        "配置来源：框架默认 just_go/configs/config.ini"
+        + (f" + {PROJECT_CONFIG_PATH}" if PROJECT_CONFIG_PATH else "")
+    )
+    if not PROJECT_CONFIG_PATH:
+        print("（项目根没有 config.ini；需要覆盖默认值或自定义配置节时自建，只写要改的项）")
+    print("阶段说明：startup=运行前（改 config.ini 后重启）；runtime=运行时（conftest 里改即时生效）")
+    print()
+    print(text)
+    return 0
+
+
 def cmd_install(args) -> int:
     """安装系统级工具：浏览器、报告工具、录屏编码器。
 
@@ -627,6 +657,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_version = sub.add_parser("version", help="显示框架版本号")
     p_version.set_defaults(func=cmd_version)
+
+    p_config = sub.add_parser("config", help="查看全部配置项及所属阶段（startup/runtime）")
+    p_config.add_argument("section", nargs="?", help="只看某个配置节，如 image / run")
+    p_config.set_defaults(func=cmd_config)
 
     p_add = sub.add_parser("add", help="注册测试项目")
     p_add.add_argument("name", help="项目名称（如 office_automation）")

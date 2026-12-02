@@ -12,6 +12,7 @@ from requests.exceptions import RequestException
 
 from just_go._internal.errors import RequestError
 from just_go._internal.logger import logger
+from just_go._internal.settings import config
 
 
 class Request:
@@ -29,24 +30,24 @@ class Request:
     def __init__(
         self,
         headers: Dict[str, str] = None,
-        timeout: Optional[Union[int, float]] = 30,
-        retry_times: int = 0,
-        retry_delay: Union[int, float] = 1.0,
+        timeout: Optional[Union[int, float]] = None,
+        retry_times: Optional[int] = None,
+        retry_delay: Optional[Union[int, float]] = None,
     ):
         """
         Args:
             headers: 全局请求头（后续请求自动携带）
-            timeout: 请求超时秒数（默认 30，避免用例无限挂起）
-            retry_times: 失败自动重试次数（默认 0 不重试；幂等请求建议开启）
-            retry_delay: 重试间隔秒数
+            timeout: 请求超时秒数，None 用 config.http.timeout（默认 30）
+            retry_times: 失败自动重试次数，None 用 config.http.retry_times（默认 0）
+            retry_delay: 重试间隔秒数，None 用 config.http.retry_delay（默认 1.0）
         """
         self.session = requests.Session()
         self.headers = {}
         if headers:
             self.headers.update(headers)
-        self.timeout = timeout
-        self.retry_times = retry_times
-        self.retry_delay = retry_delay
+        self.timeout = config.http.timeout if timeout is None else timeout
+        self.retry_times = config.http.retry_times if retry_times is None else retry_times
+        self.retry_delay = config.http.retry_delay if retry_delay is None else retry_delay
 
     def __del__(self):
         try:

@@ -18,7 +18,13 @@ class TestSectionWrapper:
     def test_boolean_parsing(self):
         cfg = make_config("[run]\nshow_browser = True\nslow_time = 500\n")
         assert cfg.run.show_browser is True
-        assert cfg.run.slow_time == "500"  # 非布尔值保留原字符串
+        # run.slow_time 已在 CONFIG_SPEC 登记为 int，按声明类型转换
+        assert cfg.run.slow_time == 500
+
+    def test_unregistered_option_keeps_raw_string(self):
+        """未在 CONFIG_SPEC 登记的项（用户自定义节）保持原字符串，不做猜测性转换"""
+        cfg = make_config("[custom]\nport = 8080\n")
+        assert cfg.custom.port == "8080"
 
     def test_false_parsing(self):
         cfg = make_config("[run]\nshow_browser = false\n")

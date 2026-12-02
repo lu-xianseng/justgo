@@ -17,6 +17,7 @@
 | `just-go run <名称\|路径> [pytest参数]` | 执行测试项目，其余参数透传 pytest |
 | `just-go shell <名称\|路径>` | 进入被测项目的 pipenv 虚拟环境（无则自动创建） |
 | `just-go version` / `just-go --version` | 显示框架版本号 |
+| `just-go config [节]` | 查看全部配置项：类型、阶段（startup/runtime）、当前值、说明 |
 
 ### `just-go run`
 
@@ -25,8 +26,8 @@
 | `--output <目录>` | 产物输出根目录，按 `输出根/项目名` 分子目录；默认输出在项目根 |
 | `--env <名称>` | 运行环境（dev/test/prod），配合 `setup_env()` 切换被测地址 |
 | `--tag <表达式>` | 按 tag 表达式筛选，支持 `and` / `or` / 括号 |
-| `--record=yes\|no` | 录屏开关（也可写在项目 `pytest.ini`） |
-| `--report-single-mode=yes\|no` | `yes` 单文件 HTML（默认）/ `no` 目录模式 |
+| `--record=yes\|no` | 录屏开关（也可写在项目 `pytest.ini`）；都不传时用 `config.record.enabled` |
+| `--report-single-mode=yes\|no` | `yes` 单文件 HTML（默认）/ `no` 目录模式；不传时用 `config.report.single_mode` |
 | `--reruns=<n>` / `--reruns-delay=<s>` | 失败重试次数与间隔 |
 | `--collect-only` | 只收集不执行 |
 
@@ -47,9 +48,20 @@
 
 ## 配置项
 
+所有可调项统一在 `config.ini`，分为两类**阶段**（`just-go config` 可查看全部项及阶段）：
+
+| 阶段 | 在哪里改 | 何时生效 |
+| --- | --- | --- |
+| **运行前（startup）** | `<项目根>/config.ini` | 导入框架时固定，改完**重启进程**才生效 |
+| **运行时（runtime）** | `config.ini` 或 `conftest.py` / 用例里赋值 | 每次调用现读，**下一次调用立即生效** |
+
+运行前项在 conftest 里赋值不会生效（常量已算完），插件会在会话开始时打警告提示；
+运行时项下一节列举。`config.run.*` 虽为运行时项，但只在**用例启动浏览器/录屏时**读取，
+已打开的浏览器不会中途重建——等价于「下一个用例起生效」。
+
 ### 项目级 `config.ini`（`<项目根>/config.ini`，可选）
 
-`just-go init` **不会**生成这个文件——绝大多数项目用不上它。需要改下面这几项时再自建，
+`just-go init` **不会**生成这个文件——绝大多数项目用不上它。需要改时再自建，
 只写要改的项，没写的沿用框架默认：
 
 ```ini
@@ -62,36 +74,128 @@
 ;log_path = logs
 ;report_path = reports
 ;cache_path = cache
-;报告标题（缺省 = 被测项目名）/ 语言（缺省 zh）
-;report_name =
-;report_language = zh
+
+[log]
+;控制台/文件日志级别、轮转（运行前项，重启生效）
+;console_level = INFO
+
+[image]
+;屏幕找图与整图相似度的默认参数（运行时项）
+;threshold = 0.50
+;similarity = 1.0
+
+[api]
+;页面级接口客户端默认超时/重试（运行时项）
+;timeout = 60
 ```
 
 **为什么这些项不能写在 conftest.py 里**：`log_path` / `report_path` / `cache_path` /
-`allure_path` / `ffmpeg_path` 在 `just_go._internal.settings` **导入时**就被拼成模块级常量
-（`LOG_PATH`、`REPORT_PATH`、`ALLURE_PATH` 等），而项目 `conftest.py` 顶部导入框架时这些
-常量已经算完；之后在 conftest 里赋值 `config.framework.report_path = ...` 只改缓存，常量
-不会重算。只有 `run.*` 与 `framework.browser_path` / `report_name` / `report_language` 是
-用到时才读，因此在 conftest 里赋值有效。
+`allure_path` / `ffmpeg_path` / `log.*` / `record.enabled` / `report.single_mode` 属于运行前项，
+在 `just_go._internal.settings` **导入时**就被拼成模块级常量（`LOG_PATH`、`REPORT_PATH`、
+`ALLURE_PATH` 等）或决定 sink 状态，而项目 `conftest.py` 顶部导入框架时这些常量已经算完；
+之后在 conftest 里赋值 `config.framework.report_path = ...` 只改缓存，常量不会重算。
 
 `config.ini` 里的路径都是**机器相关**的，团队里各不相同，因此这个文件适合不提交：
 自建后可加进 `.gitignore`，每台机器放一份自己的。
 
 ### 框架默认（`just_go/configs/config.ini`，装包后不用改）
 
-| 配置项 | 说明 |
-| --- | --- |
-| `framework.browser_path` | 浏览器可执行文件路径（默认 Playwright 自带） |
-| `framework.allure_path` | allure 路径；留空自动查找 PATH → `~/.just-go/allure/*/bin` |
-| `framework.ffmpeg_path` | ffmpeg 路径；留空自动查找 PATH → `~/.just-go/ffmpeg` |
-| `framework.report_name` / `report_language` | 报告标题（缺省=被测项目名）/ 语言（缺省 `zh`） |
-| `framework.log_path` / `report_path` / `cache_path` | 产物目录名（默认 `logs` / `reports` / `cache`） |
-| `run.slow_time` | 操作慢速等待毫秒数（默认 500） |
-| `run.show_browser` | `True` 显示窗口 / `False` 无头 |
-| `run.browser_type` | `chromium` / `firefox` / `webkit` |
-| `run.storage_state` | 登录态文件路径，留空不启用 |
+配置项清单在代码里是 `just_go._internal.settings.CONFIG_SPEC`（每项含类型、缺省值、
+阶段、说明），`CONFIG_SPEC` 与 `config.ini` 由测试保证一一对应。
 
-改 `config.ini` 后需重启进程才生效。
+| 节 | 配置项 | 阶段 | 说明 |
+| --- | --- | --- | --- |
+| `framework` | `browser_path` | startup | 浏览器可执行文件路径（默认 Playwright 自带） |
+| | `allure_path` | startup | allure 路径；留空自动查找 PATH → `~/.just-go/allure/*/bin` |
+| | `ffmpeg_path` | startup | ffmpeg 路径；留空自动查找 PATH → `~/.just-go/ffmpeg` |
+| | `log_path` / `report_path` / `cache_path` | startup | 产物目录名（默认 `logs` / `reports` / `cache`） |
+| | `allure_install_version` | startup | `just-go install allure` 的缺省版本 |
+| | `report_name` / `report_language` | runtime | 报告标题（缺省=被测项目名）/ 语言（缺省 `zh`） |
+| `run` | `slow_time` | runtime | 操作慢速等待毫秒数（默认 500） |
+| | `show_browser` | runtime | `True` 显示窗口 / `False` 无头 |
+| | `browser_type` | runtime | `chromium` / `firefox` / `webkit` |
+| | `storage_state` | runtime | 登录态文件路径，留空不启用 |
+| `log` | `format` / `console_level` / `file_level` / `rotation` / `retention` | startup | 日志格式、级别、轮转（sink 在导入时建好） |
+| | `max_value_len` | runtime | 写进日志的单个值最大长度，超出截断 |
+| `image` | `similarity` / `retries` / `retry_interval` | runtime | `find_image` 默认相似度门槛、重试次数与间隔 |
+| | `timeout` / `interval` | runtime | `wait_image` 默认最长等待与轮询间隔 |
+| | `assert_timeout` | runtime | `assert_image` 默认等待秒数 |
+| | `grayscale` / `method` | runtime | 是否转灰度 / 匹配算法 |
+| | `background` / `canvas` / `padding` / `fraction` | runtime | 整图比对的轮廓阈值、归一化画布与留白、SSIM 最差区域比例 |
+| | `threshold` | runtime | 整图相似度断言门槛（SSIM worst） |
+| `api` | `timeout` / `retry_times` | runtime | 页面级接口客户端默认超时（秒）/ 重试次数 |
+| `http` | `timeout` / `retry_times` / `retry_delay` | runtime | 独立 HTTP 封装默认超时、重试次数与间隔（秒） |
+| `web` | `wait_text_timeout` | runtime | `wait_for_text` 默认等待毫秒数 |
+| `record` | `enabled` | startup | 是否录屏（`pytest.ini` 的 `--record` 优先） |
+| | `framerate` / `out_type` | runtime | 抓屏帧率 / 输出格式（`mp4` / `webm`） |
+| `report` | `single_mode` | startup | 单文件报告模式（`--report-single-mode` 优先） |
+
+改 `config.ini` 后需重启进程才生效；运行时项也可以在 `conftest.py` 里直接赋值：
+
+```python
+from just_go.config import config
+
+config.api.timeout = 60           # 下一次请求生效
+config.image.threshold = 0.90     # 下一次图像比对生效
+config.run.show_browser = False   # 下一个用例启动浏览器时生效
+```
+
+### 在测试项目里怎么用
+
+**1. 覆盖框架默认值**：项目根自建 `config.ini`，只写要改的项，其余沿用框架默认。
+运行前项改这里才生效，运行时项改这里或 conftest 都行：
+
+```ini
+# <项目根>/config.ini
+[framework]
+browser_path = C:\Program Files\Google\Chrome\Application\chrome.exe
+
+[image]
+threshold = 0.90
+
+[api]
+timeout = 60
+```
+
+**2. 运行时临时改**：写在 `conftest.py` 顶部（对所有用例生效），或用例里改（只对之后的调用生效）：
+
+```python
+# conftest.py
+from just_go.config import config
+
+config.api.timeout = 60
+config.image.threshold = 0.90
+```
+
+```python
+# 某个用例里只影响自己
+def test_xxx(page):
+    config.web.wait_text_timeout = 30_000
+    page.wait_for_text("加载完成")     # 用 30s
+```
+
+**3. 自定义配置节**：项目自己的业务配置也可以写进同一个 `config.ini`，
+`config.<节>.<项>` 直接读（自定义项不做类型转换，读到的是字符串，需要时自己 int/float）：
+
+```ini
+# <项目根>/config.ini
+[project]
+default_user = admin
+order_timeout = 30
+```
+
+```python
+from just_go.config import config
+
+config.project.default_user              # "admin"
+int(config.project.order_timeout)        # 30
+```
+
+**4. 确认当前值**：`just-go config`（全部）、`just-go config image`（单节，含项目自定义节）。
+输出会标出每项的类型与阶段，以及本次加载了哪个项目的 `config.ini`。
+
+**5. 优先级**：显式函数参数 > `conftest.py` / 用例里的赋值 > `<项目根>/config.ini` >
+框架默认 `just_go/configs/config.ini` > 代码内缺省值。
 
 ### 项目 `conftest.py` 与命令行
 
@@ -162,6 +266,32 @@ demo/
 - **Allure 报告** 需要 Java：`just-go install allure` 会自动尝试安装 JDK
 - **ffmpeg** 录屏需要：`just-go install ffmpeg` 一次安装，所有项目共用
 - **图像识别** 可选依赖：`pipenv install "just-go[image]"`（numpy / opencv-python-headless / pillow / mss）
+
+### 图像能力分工（`just_go.image`）
+
+| 能力 | 入口 | 位置敏感 | 适用 |
+| --- | --- | --- | --- |
+| 模板匹配找图 | `find_image` / `wait_image` / `assert_image` | 是（在画面里平移搜索） | 点按钮、查状态栏、验证图标出现 |
+| 整图相似度 | `compare_image` / `assert_image_similar` | 否（逐像素比结构） | 渲染结果、截图基线、整页回归 |
+
+`compare_image(reference, actual=None, normalize=False, fraction=0.05, background=240, canvas=900, padding=20)`：
+
+- `reference` / `actual` 支持文件路径、`PIL.Image`、numpy 图像（灰度或 BGR/BGRA）、PNG·JPEG 字节
+  （`locator.screenshot()` 的返回值可直接传）；省略 `actual` 时截当前全屏。
+- 返回值 `SimilarityResult`：`ssim_worst`（**主判据**：SSIM 图里最差 `fraction` 区域均值）、
+  `ssim_mean`（物体区整体 SSIM）、`iou`（轮廓 IoU）、`aspect_ref` / `aspect_act` / `aspect_err`、
+  `size_ref` / `size_act` / `size_match` / `resized` / `normalized`。
+- `normalize=True`：先裁物体轮廓、等比缩放进 `canvas` 画布并居中——画布大小、物体位置不同的
+  白底渲染图可比；`False`（默认）直接按像素比，尺寸不同时把 `actual` 缩放到 `reference` 尺寸并
+  在结果里标 `resized=True`。
+- 为什么用 SSIM 而不是 `find_image` 分数：模板匹配会平移去找最像的位置，整幅图当模板时
+  大面积一致会稀释局部差异（实测删掉整条引脚仍有 0.91）；SSIM 取最差 5% 区域后能降到
+  0.47。整体 SSIM 同样会被稀释（删引脚后整体仍有 0.97）。
+- 有关卡阈值时用断言版：`page.assert_image_similar(expected, actual=None, threshold=0.50, measure="worst")`，
+  反向 `page.assert_not_image_similar(...)`；失败文案带 worst/mean SSIM、IoU、长宽比偏差、两边尺寸。
+  默认 0.50 是粗比对门槛，光照可控的截图基线建议 0.90+。
+- 出图：`ssim_heatmap(...)` 返回 JET 配色的 BGR 热力图（蓝=差异大），`to_png_bytes(...)` 转 PNG
+  字节，可直接 `allure.attach`。
 
 ### 依赖分工
 

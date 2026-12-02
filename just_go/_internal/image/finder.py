@@ -15,7 +15,7 @@ from PIL import Image as PILImage
 
 from just_go._internal.errors import MatchNotFoundError, TemplateNotFoundError
 from just_go._internal.logger import logger
-from just_go._internal.settings import IMAGE_PATH
+from just_go._internal.settings import IMAGE_PATH, config
 
 from . import capture
 from .result import FindResult, Match
@@ -297,14 +297,14 @@ def _collect_matches(
 
 def find_by_image(
     *images: Any,
-    similarity: float = 1.0,
-    retries: int = 0,
-    retry_interval: int = 1000,
-    grayscale: bool = True,
+    similarity: Optional[float] = None,
+    retries: Optional[int] = None,
+    retry_interval: Optional[int] = None,
+    grayscale: Optional[bool] = None,
     source: Any = None,
     return_all: bool = False,
     required: bool = False,
-    method: str = "ccoeff",
+    method: Optional[str] = None,
     search_dirs: Sequence[Any] | None = None,
 ) -> FindResult:
     """在当前屏幕（或指定画面）中查找目标图片，返回命中位置。
@@ -313,21 +313,28 @@ def find_by_image(
         ``find_by_image("a", "b.jpg")``（"a" 会自动补 .png/.jpg/.jpeg）或
         ``find_by_image(["a.png", "b.png"])``。多个图片之间是「或」语义：
         命中的是第 1 张满足相似度的图；同一次尝试里若多张都命中，取分数最高的那张。
-    :param similarity: 相似度阈值，默认 1.0 即 100%。也接受百分数写法（90 表示 90%）。
-    :param retries: 重试次数，默认 0（即只尝试 1 次）；每一轮都会重新取图。
-    :param retry_interval: 重试间隔（毫秒），默认 1000。
-    :param grayscale: 是否转灰度后匹配，默认 True。灰度更快、对颜色轻微差异更宽容。
+    :param similarity: 相似度阈值，None 用 config.image.similarity（默认 1.0 即 100%）。
+        也接受百分数写法（90 表示 90%）。
+    :param retries: 重试次数，None 用 config.image.retries（默认 0，即只尝试 1 次）；
+        每一轮都会重新取图。
+    :param retry_interval: 重试间隔（毫秒），None 用 config.image.retry_interval（默认 1000）。
+    :param grayscale: 是否转灰度后匹配，None 用 config.image.grayscale（默认 True）。
     :param source: 搜索画面来源，默认 None = 全屏（含多显示器）。
         也可传：截图文件路径 / PIL.Image / numpy 图像 / (x, y, w, h) 屏幕区域 /
         无参可调用对象（每轮尝试前都会调用一次，便于自定义取图）。
     :param return_all: True 时把该模板所有达标位置放进 ``matches``。
     :param required: True 时未命中直接抛 ``MatchNotFoundError``，适合断言语义。
-    :param method: 匹配算法，``ccoeff``（默认）/``corr``/``sqdiff``。
-    :param search_dirs: 相对路径的额外搜索目录（默认从当前工作目录找）。
+    :param method: 匹配算法，None 用 config.image.method（ccoeff/corr/sqdiff）。
+    :param search_dirs: 相对路径的额外搜索目录（默认基于测试项目根）。
 
     :return: ``FindResult``，未命中也可用（``bool(result)`` 为 False，
         并从 ``best_score``/``best_path`` 看到最接近的结果）。
     """
+    similarity = config.image.similarity if similarity is None else similarity
+    retries = config.image.retries if retries is None else retries
+    retry_interval = config.image.retry_interval if retry_interval is None else retry_interval
+    grayscale = config.image.grayscale if grayscale is None else grayscale
+    method = config.image.method if method is None else method
     tpl_paths = _collect_image_paths(images, search_dirs)
     threshold = _normalize_similarity(similarity)
 

@@ -36,6 +36,7 @@ except ImportError as e:  # pragma: no cover - 环境缺 playwright
 
 from just_go._internal.errors import ConfigError, RequestError
 from just_go._internal.logger import logger
+from just_go._internal.settings import config
 
 __all__ = ["APIRequest", "AsyncAPIRequest", "ApiResponse", "AsyncApiResponse"]
 
@@ -274,8 +275,8 @@ class APIRequest:
         context: APIRequestContext,
         base_url=None,
         headers=None,
-        timeout: float = 30,
-        retry_times: int = 0,
+        timeout: float = None,
+        retry_times: int = None,
         fail_on_status: bool = False,
     ):
         """
@@ -283,10 +284,13 @@ class APIRequest:
             context: Playwright 的 APIRequestContext（由 page.context.request 提供）
             base_url: 接口基址，缺省取环境变量 JUSTGO_TEST_BASE_URL
             headers: 全局请求头（每次请求自动携带，调用时可覆盖同名项）
-            timeout: 超时秒数（内部转毫秒），默认 30
-            retry_times: 网络错误重试次数（Playwright 内置 max_retries，只重试网络层错误，不重试 5xx）
+            timeout: 超时秒数（内部转毫秒），None 用 config.api.timeout（默认 30）
+            retry_times: 网络错误重试次数，None 用 config.api.retry_times（默认 0）；
+                Playwright 内置 max_retries，只重试网络层错误，不重试 5xx
             fail_on_status: 非 2xx 是否抛异常，默认 False（业务返回非 2xx 的接口不受影响）
         """
+        timeout = config.api.timeout if timeout is None else timeout
+        retry_times = config.api.retry_times if retry_times is None else retry_times
         if int(retry_times) < 0:
             raise ValueError(f"retry_times 不能为负数，收到 {retry_times}")
         self.context = context
@@ -552,10 +556,12 @@ class AsyncAPIRequest:
         context: AsyncAPIRequestContext,
         base_url=None,
         headers=None,
-        timeout: float = 30,
-        retry_times: int = 0,
+        timeout: float = None,
+        retry_times: int = None,
         fail_on_status: bool = False,
     ):
+        timeout = config.api.timeout if timeout is None else timeout
+        retry_times = config.api.retry_times if retry_times is None else retry_times
         if int(retry_times) < 0:
             raise ValueError(f"retry_times 不能为负数，收到 {retry_times}")
         self.context = context

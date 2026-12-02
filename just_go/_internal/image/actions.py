@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from just_go._internal.logger import logger
-from just_go._internal.settings import IMAGE_PATH
+from just_go._internal.settings import IMAGE_PATH, config
 
 from .finder import find_by_image
 from .result import FindResult
@@ -45,6 +45,8 @@ def _poll(
     **kwargs: Any,
 ) -> FindResult:
     """在 timeout 秒内反复找图（interval 为两轮之间的间隔，单位秒）。"""
+    timeout = config.image.timeout if timeout is None else timeout
+    interval = config.image.interval if interval is None else interval
     interval = max(0.0, float(interval))
     attempts = max(1, int(float(timeout) / interval) + 1) if interval > 0 else 1
     return find_by_image(
@@ -58,14 +60,14 @@ def _poll(
 
 def find_image(
     *images: Any,
-    similarity: float = 1.0,
-    retries: int = 0,
-    retry_interval: int = 1000,
-    grayscale: bool = True,
+    similarity: Optional[float] = None,
+    retries: Optional[int] = None,
+    retry_interval: Optional[int] = None,
+    grayscale: Optional[bool] = None,
     source: Any = None,
     return_all: bool = False,
     required: bool = False,
-    method: str = "ccoeff",
+    method: Optional[str] = None,
     search_dirs: Optional[Sequence[Any]] = None,
 ) -> FindResult:
     """在当前屏幕（或指定画面）里找图。
@@ -73,24 +75,22 @@ def find_image(
     模板相对路径基于测试项目根解析（settings.IMAGE_PATH = 项目根，
     例如传 "images/btn" 或 "assets/img/btn"）。
 
-    参数：
+    参数（None 表示用 config.ini 的 [image] 节默认值，可在 conftest 里覆盖）：
         images          1 个或多个模板图路径。可写 find_image("a.png")、
                         find_image("a", "b")（自动补 .png/.jpg/.jpeg）、
                         find_image(["a.png", "b.png"])。多个之间是「或」语义：
                         命中的是第 1 张满足相似度的图，同轮多张命中时取分数最高的那张。
-        similarity      相似度阈值，默认 1.0（100%）；也接受百分数写法（90 表示 90%）。
-        retries         重试次数，默认 0（即只尝试 1 次）；每一轮都会重新取图。
-        retry_interval  重试间隔（毫秒），默认 1000。
-        grayscale       是否转灰度后匹配，默认 True。灰度更快、对颜色轻微差异更宽容。
+        similarity      相似度门槛（默认 image.similarity = 1.0）；也接受百分数（90）。
+        retries         重试次数（默认 image.retries = 0，即只尝试 1 次）。
+        retry_interval  重试间隔毫秒（默认 image.retry_interval = 1000）。
+        grayscale       是否转灰度匹配（默认 image.grayscale = true）。
         source          搜索画面，默认 None = 全屏（含多显示器）。也可传
                         (x, y, w, h) 屏幕区域（明显更快）、截图文件路径、
                         PIL.Image、numpy 图像、无参可调用对象（每轮尝试前调用一次）。
                         传图片或内存图像时，命中坐标是图内坐标，不再是屏幕坐标。
         return_all      True 时把该模板所有达标位置放进 FindResult.matches。
         required        True 时未命中抛 MatchNotFoundError，适合断言语义。
-        method          匹配算法：ccoeff（默认，抗整体亮度偏移）、
-                        corr（直接用像素相关，对纯色块更敏感）、
-                        sqdiff（差值平方，内部已翻转为 1-score）。
+        method          匹配算法（默认 image.method = ccoeff）、corr、sqdiff。
         search_dirs     相对路径的搜索目录，默认 [IMAGE_PATH]。
 
     返回 FindResult。未命中也能用：bool(result) 为 False，
@@ -120,27 +120,28 @@ def find_image(
 
 def wait_image(
     *images: Any,
-    similarity: float = 1.0,
-    timeout: float = 10,
-    interval: float = 0.5,
-    grayscale: bool = True,
+    similarity: Optional[float] = None,
+    timeout: Optional[float] = None,
+    interval: Optional[float] = None,
+    grayscale: Optional[bool] = None,
     source: Any = None,
-    method: str = "ccoeff",
+    method: Optional[str] = None,
     search_dirs: Optional[Sequence[Any]] = None,
 ) -> FindResult:
     """在 timeout 秒内反复找图，命中即返回；超时返回 found=False 的结果（不抛异常）。
 
-    参数：
+    参数（None 表示用 config.ini 的 [image] 节默认值）：
         images      同 find_image：1 个或多个模板图路径，可省略 .png/.jpg/.jpeg
                     后缀，多个之间是「或」语义。
-        similarity  相似度阈值，默认 1.0（100%）；也接受百分数写法（90 表示 90%）。
-        timeout     最长等待秒数，默认 10。实际尝试次数由 timeout / interval 推算，
-                    至少 1 次。
-        interval    两轮尝试之间的间隔秒数，默认 0.5；传 0 表示只尝试 1 次。
-        grayscale   是否转灰度后匹配，默认 True。
+        similarity  相似度门槛（默认 image.similarity = 1.0）；也接受百分数（90）。
+        timeout     最长等待秒数（默认 image.timeout = 10）。实际尝试次数由
+                    timeout / interval 推算，至少 1 次。
+        interval    两轮尝试之间的间隔秒数（默认 image.interval = 0.5）；
+                    传 0 表示只尝试 1 次。
+        grayscale   是否转灰度匹配（默认 image.grayscale = true）。
         source      搜索画面，默认 None = 全屏（含多显示器）。也可传 (x, y, w, h)
                     屏幕区域、截图文件路径、PIL.Image、numpy 图像、无参可调用对象。
-        method      匹配算法：ccoeff（默认）、corr、sqdiff。
+        method      匹配算法（默认 image.method = ccoeff）/ corr / sqdiff。
         search_dirs 相对路径的搜索目录，默认 [IMAGE_PATH]。
 
     返回 FindResult；超时同样返回对象（found 为 False，attempts 是实际尝试次数，

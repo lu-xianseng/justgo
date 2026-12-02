@@ -3,6 +3,34 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 版本号递增规则：修复 `x.y.patch+1`，新功能 `x.minor+1`，不兼容变更 `major+1`。
 
+## [0.3.7] - 2026-12-02
+
+### 新增
+- **整图相似度比对 `just_go.image.compare_image`**：补齐「找图」之外的另一类图像能力。`find_image` 是在大图里**找**小图的位置（位置敏感），整幅图直接当模板会因平移搜索导致分数虚高（实测删掉一整条引脚仍有 0.91）；`compare_image` 逐像素比两张**整图**的内容，返回 `SimilarityResult`：
+  - `ssim_worst`（**主判据**）：SSIM 图里最差 `fraction`（默认 5%）区域的平均值。整体 SSIM 会被大面积一致稀释——删掉一处结构后整体仍有 0.97，最差区域已降到 0.47；
+  - `ssim_mean`（物体区整体 SSIM）、`iou`（轮廓 IoU）、`aspect_*`（轮廓长宽比及相对偏差）作为参考信息；
+  - `size_ref` / `size_act` / `size_match` / `resized` / `normalized` 记录对齐方式，尺寸不同时把 actual 缩放到 reference 尺寸并标 `resized=True`，不隐式抹平尺寸差异。
+- **`normalize=True` 轮廓归一化**：先裁物体轮廓、等比缩放进同一画布并居中，适用于白底渲染图（画布大小、物体位置不同但内容一致）。归一化必须等比+居中，直接拉伸成正方形会把「长宽比不同」这个真实差异抹掉。
+- **公开工具函数**：`ssim` / `ssim_map` / `worst_region_ssim` / `silhouette_canvas` / `aspect_ratio` / `ssim_heatmap`（JET 配色的差异热力图，蓝=差异大）/ `to_png_bytes`（转 PNG 字节便于 `allure.attach`）。全部从 `just_go.image` 导出，未装 `just-go[image]` 时仍是惰性报错。
+- **断言对 `assert_image_similar` / `assert_not_image_similar`**（写在 `AssertCommon`，同步/异步通用）：`threshold` 默认 0.50、`measure` 可选 `worst`（默认）/`mean`；失败文案带 worst/mean SSIM、轮廓 IoU、长宽比偏差与两边尺寸，并提示用 `ssim_heatmap` 定位差异。
+- 输入形式统一支持：文件路径（含中文路径）、`PIL.Image`、numpy 图像（灰度 / BGR / BGRA / 灰度+alpha）、PNG·JPEG 字节（Playwright `locator.screenshot()` 的返回值可直接传）。带 alpha 的图（截图常见）先按白底合成，透明区不会被当成黑色物体；`actual` 省略时截当前全屏，与 `find_image(source=None)` 语义一致。
+- **配置统一到 `config.ini`，并显式区分「运行前」与「运行时」两类阶段**：此前大量默认值散落在各模块（`image` 的相似度/超时、`api` 与 `http` 的超时重试、日志格式/级别/轮转、录屏帧率与格式、`wait_for_text` 超时、报告模式等），只能改代码。现在全部登记在 `just_go._internal.settings.CONFIG_SPEC`，每个配置项声明**类型、缺省值、阶段、中文说明**，并落在 `just_go/configs/config.ini`（新增 `[log]` / `[image]` / `[api]` / `[http]` / `[web]` / `[record]` / `[report]` 节）：
+  - **运行前（startup）**：导入时即被读成模块级常量或决定进程级状态（产物目录、日志 sink、工具路径、录屏开关、报告模式）。这类项**必须写 `config.ini`**，conftest 里赋值不生效；
+  - **运行时（runtime）**：每次使用现读，在 conftest 或用例里赋值后**下一次调用立即生效**（`config.api.timeout = 60`、`config.image.threshold = 0.8`）。
+  - `config.run.*` 标为运行时（现读），但只在用例启动浏览器/录屏时读取，等价于「下一个用例起生效」。
+- **`just-go config [节]` 命令**：输出全部配置项的类型、阶段、当前值与说明，避免再靠翻代码确认某项在哪、能不能运行时改。项目在 `config.ini` 里**自定义的节/项**同样会列出（标为 `custom`），并打印本次加载的项目根与 `config.ini` 路径。
+- **阶段被误用时给出明确警告**：conftest 里改了运行前项时，`pytest_configure` 打一条 warning（带项名与当前值，提示改 `config.ini` 后重启），不再静默不生效。
+- **配置项按声明类型转换**：`config.image.threshold` 读到的是 `float`、`api.timeout` 是 `float`、`retries` 是 `int`，`"0.8"` 这类字符串赋值也会在写入时转成声明类型；未登记的项（用户自定义节）保持原字符串，不做猜测性转换。
+
+### 变更
+- **函数签名默认值改为 `None` = 用配置值**：`find_image` / `wait_image` / `assert_image` / `assert_not_image` / `compare_image` / `ssim_heatmap` / `worst_region_ssim` / `silhouette_canvas` / `aspect_ratio` / `APIRequest` / `AsyncAPIRequest` / `Request` / `Record` / `wait_for_text` 的默认值不再写死，改为 `None` 时读取对应配置节。显式传参仍然优先，行为与原来一致。
+- `--record` / `--report-single-mode` 的缺省值改由配置提供（命令行显式传值仍优先）。
+
+### 测试
+- 新增 `tests/test_image_similarity.py`（33 项）：四种输入形式结果一致、透明区垫白、BGR 与灰度等价、不支持的类型/越界参数/缺失文件分别抛 `TypeError` / `ValueError` / `TemplateNotFoundError`；对齐行为（平移在 `normalize=True` 时被消除、尺寸不同标 `resized`）、归一化画布居中且返回原轮廓框、空白图无法归一化；指标标定（亮度 +5 仍 >0.95、删一处结构 worst<0.5 而 mean>0.7）、全白图自比不为 0；断言正反向、`measure` 非法值报错。未装可选依赖时整组 `skip`，不影响 CI
+- 新增 `tests/test_config_center.py`（30 项）：`CONFIG_SPEC` 与 `config.ini` **双向一一对应**（防止新增项漏登记、或登记了却不落文件）、阶段/类型取值合法、类型转换（含字符串赋值转换）、运行前项赋值告警、运行时项不告警、`describe()` 覆盖全部项与自定义节、缺失节/项报错，以及 `api.timeout` / `http.*` 从配置现读、显式传参优先。
+- `tests/test_settings.py` 同步：`run.slow_time` 现在按声明类型转成 int，未登记项仍保持字符串。
+
 ## [0.3.6] - 2026-11-20
 
 ### 修复

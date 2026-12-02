@@ -22,6 +22,7 @@ from playwright.sync_api import expect as sync_expect
 
 from just_go._internal.element import AsyncElement, Element
 from just_go._internal.logger import logger
+from just_go._internal.settings import config
 
 
 def _to_locator(obj):
@@ -113,22 +114,22 @@ class AssertCommon:
     def assert_image(
         self,
         *images,
-        similarity=1.0,
-        timeout=3.0,
-        interval=0.5,
+        similarity=None,
+        timeout=None,
+        interval=None,
         source=None,
-        method="ccoeff",
+        method=None,
         search_dirs=None,
     ):
         """断言屏幕上能找到目标图片，返回命中结果（可继续取坐标）。
 
-        参数：
+        参数（None 表示用 config.ini 的 [image] 节默认值）：
             images      1 个或多个模板图路径，可省略 .png/.jpg/.jpeg 后缀（相对路径基于项目根）
-            similarity  相似度阈值，默认 1.0（100%）；屏幕存在光标、悬停动画时可传 0.98
-            timeout     等待秒数，默认 3；屏幕内容加载慢时调大
-            interval    两轮检测的间隔秒数，默认 0.5
+            similarity  相似度门槛（默认 image.similarity = 1.0）；光标/悬停动画可传 0.98
+            timeout     等待秒数（默认 image.assert_timeout = 3）；加载慢时调大
+            interval    两轮检测的间隔秒数（默认 image.interval = 0.5）
             source      搜索画面，默认全屏；也可传 (x, y, w, h) 屏幕区域或截图文件
-            method      匹配算法：ccoeff（默认，抗亮度偏移）/ corr / sqdiff
+            method      匹配算法（默认 image.method = ccoeff）/ corr / sqdiff
             search_dirs 相对路径的搜索目录，默认项目根目录
 
         未命中抛 AssertionError，文案带尝试次数与最高相似度。
@@ -139,7 +140,7 @@ class AssertCommon:
         result = wait_image(
             *images,
             similarity=similarity,
-            timeout=timeout,
+            timeout=config.image.assert_timeout if timeout is None else timeout,
             interval=interval,
             source=source,
             method=method,
@@ -156,11 +157,11 @@ class AssertCommon:
     def assert_not_image(
         self,
         *images,
-        similarity=1.0,
-        timeout=0,
-        interval=0.5,
+        similarity=None,
+        timeout=None,
+        interval=None,
         source=None,
-        method="ccoeff",
+        method=None,
         search_dirs=None,
     ):
         """断言屏幕上找不到目标图片；timeout>0 时要求这段时间内一直未出现才算通过。
@@ -175,7 +176,7 @@ class AssertCommon:
         result = wait_image(
             *images,
             similarity=similarity,
-            timeout=timeout,
+            timeout=0 if timeout is None else timeout,
             interval=interval,
             source=source,
             method=method,
@@ -190,6 +191,126 @@ class AssertCommon:
             f"图片未出现（符合预期）：{' / '.join(str(i) for i in images)}，"
             f"最高相似度 {result.best_score:.4f}"
         )
+        return result
+
+    def assert_image_similar(
+        self,
+        expected,
+        actual=None,
+        threshold=None,
+        normalize=False,
+        fraction=None,
+        background=None,
+        canvas=None,
+        padding=None,
+        measure="worst",
+    ):
+        """断言两张整图内容相似（SSIM），返回 SimilarityResult（可继续看各项指标）。
+
+        与 assert_image 的分工：assert_image 是「在大图里找小图」，这个是「两整图
+        是否一致」。整幅图当模板传给 find_image 会因平移搜索导致分数虚高，别这么用。
+
+        参数：
+            expected   参考图：文件路径 / PIL.Image / numpy 图像 / PNG·JPEG 字节
+                       （Playwright 的 locator.screenshot() 返回值可直接传）
+            actual     实际图，同上；省略时截取当前全屏（配合屏幕上的渲染结果比对）
+            threshold  相似度门槛，None 用 config.image.threshold（默认 0.50）。见下方标定说明
+            measure    拿哪个指标与 threshold 比：worst（默认，最差 5% 区域 SSIM）
+                       / mean（物体区整体 SSIM）
+            normalize  True = 先裁物体轮廓、等比归一化到同一画布再比。
+                       白底渲染图、画布大小或物体位置不同的截图基线用 True；
+                       False（默认）= 直接按像素比，尺寸不同时把 actual 缩放到 expected
+            fraction   worst 判据取最低的这块比例像素（默认 image.fraction = 0.05）
+            background 轮廓/掩码的灰度阈值（默认 image.background = 240）
+            canvas/padding  normalize=True 时的画布边长与留白（默认 image.canvas / padding）
+
+        为什么默认看 worst 而不是整体 SSIM：整体均值会被大面积一致稀释——实测把
+        一根引脚整条删掉，整体 SSIM 仍有 0.97，而最差 5% 区域降到 0.47。默认门槛
+        0.50 标定在「局部轻度亮度差 ≈0.56」与「删掉一处结构 ≈0.47」之间；对光照
+        完全可控的截图基线可以提到 0.90 以上，rough 对比可以降到 0.30。
+
+        不达标抛 AssertionError，文案带 SSIM（worst/mean）、轮廓 IoU、长宽比偏差与
+        两边尺寸；需要出图定位差异时用 compare_image(...) + ssim_heatmap(...)。
+        需要 just-go[image] 可选依赖，未安装时抛 SoftwareNotInstallError。
+        """
+        from just_go.image import compare_image
+
+        threshold = config.image.threshold if threshold is None else threshold
+        result = compare_image(
+            expected,
+            actual,
+            normalize=normalize,
+            fraction=fraction,
+            background=background,
+            canvas=canvas,
+            padding=padding,
+        )
+        key = str(measure).lower()
+        if key not in ("worst", "mean"):
+            raise ValueError(f"measure 只能是 'worst' 或 'mean'，收到：{measure!r}")
+        score = result.ssim_worst if key == "worst" else result.ssim_mean
+
+        detail = (
+            f"SSIM 最差 {result.ssim_worst:.4f} / 整体 {result.ssim_mean:.4f}，"
+            f"轮廓 IoU {result.iou:.4f}，长宽比偏差 {result.aspect_err * 100:.1f}%，"
+            f"尺寸 {result.size_ref[0]}x{result.size_ref[1]} vs "
+            f"{result.size_act[0]}x{result.size_act[1]}"
+            f"{'（已缩放）' if result.resized else ''}"
+            f"{'，已按轮廓归一化' if result.normalized else ''}"
+        )
+        if score < threshold:
+            raise AssertionError(
+                f"图像相似度不达标：{key} SSIM {score:.4f} < 门槛 {threshold:.4f}；{detail}"
+                "\n提示：用 compare_image(...) + ssim_heatmap(...) 出热力图定位差异区域"
+            )
+        logger.info(f"图像相似（{key} SSIM {score:.4f} ≥ {threshold:.4f}）：{detail}")
+        return result
+
+    def assert_not_image_similar(
+        self,
+        expected,
+        actual=None,
+        threshold=None,
+        normalize=False,
+        fraction=None,
+        background=None,
+        canvas=None,
+        padding=None,
+        measure="worst",
+    ):
+        """断言两张整图内容不相似（用于「画面没有退化成旧版本 / 没串图」这类反向校验）。
+
+        参数与 assert_image_similar 相同，判定方向相反：指标 >= threshold 时判失败，
+        低于门槛时正常返回 SimilarityResult。
+        """
+        from just_go.image import compare_image
+
+        threshold = config.image.threshold if threshold is None else threshold
+        result = compare_image(
+            expected,
+            actual,
+            normalize=normalize,
+            fraction=fraction,
+            background=background,
+            canvas=canvas,
+            padding=padding,
+        )
+        key = str(measure).lower()
+        if key not in ("worst", "mean"):
+            raise ValueError(f"measure 只能是 'worst' 或 'mean'，收到：{measure!r}")
+        score = result.ssim_worst if key == "worst" else result.ssim_mean
+
+        detail = (
+            f"SSIM 最差 {result.ssim_worst:.4f} / 整体 {result.ssim_mean:.4f}，"
+            f"轮廓 IoU {result.iou:.4f}，长宽比偏差 {result.aspect_err * 100:.1f}%，"
+            f"尺寸 {result.size_ref[0]}x{result.size_ref[1]} vs "
+            f"{result.size_act[0]}x{result.size_act[1]}"
+        )
+        if score >= threshold:
+            raise AssertionError(
+                f"图像应不相似但相似度达标：{key} SSIM {score:.4f} ≥ 门槛 {threshold:.4f}；{detail}"
+            )
+        logger.info(f"图像不相似（符合预期，{key} SSIM {score:.4f} < {threshold:.4f}）：{detail}")
         return result
 
 

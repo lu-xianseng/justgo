@@ -221,8 +221,10 @@ class Record:
     项目虚拟环境无需安装录屏相关 Python 包；缺失时运行 `just-go install ffmpeg` 装一次即可。
     """
 
-    def __init__(self, framerate=10, source="desktop", out_type="mp4"):
+    def __init__(self, framerate=None, source="desktop", out_type=None):
         self.__exe = None
+        framerate = config.record.framerate if framerate is None else framerate
+        out_type = config.record.out_type if out_type is None else out_type
         if out_type not in ["webm", "mp4"]:
             raise ValueError("out_type must be webm or mp4")
         self.__out_type = out_type

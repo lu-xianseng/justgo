@@ -18,7 +18,14 @@ from _pytest.python import Function
 from just_go._internal.errors import ConfigError
 from just_go._internal.logger import custom_logger, logger, set_case_label
 from just_go._internal.parse_tag import ParseTag  # 显式导入，确保使用 tag/ 目录限定的新版 ParseTag
-from just_go._internal.settings import ROOTDIR, TEMP_PATH, TMP_REPORT_PATH, config
+from just_go._internal.settings import (
+    ROOTDIR,
+    TEMP_PATH,
+    TMP_REPORT_PATH,
+    config,
+    warn_if_startup_overridden,
+)
+from just_go._internal.settings import config as settings_config
 from just_go._internal.tools import generate_report, record
 from just_go.config import apply_env
 
@@ -168,9 +175,9 @@ def pytest_addoption(parser):
     parser.addoption(
         "--record",
         action="store",
-        default="no",
+        default=None,
         choices=["yes", "no"],
-        help="启用录屏功能 (yes/no)",
+        help="启用录屏功能 (yes/no)；不传时用 config.record.enabled",
     )
     parser.addoption(
         "--env",
@@ -181,9 +188,9 @@ def pytest_addoption(parser):
     parser.addoption(
         "--report-single-mode",
         action="store",
-        default="yes",
+        default=None,
         choices=["yes", "no"],
-        help="报告生成模式：yes=单文件 HTML，no=目录模式",
+        help="报告生成模式：yes=单文件 HTML，no=目录模式；不传时用 config.report.single_mode",
     )
 
 
@@ -194,12 +201,26 @@ def pytest_sessionfinish(session, exitstatus):
     generate_report.run()
 
 
+def _config_bool(value) -> bool:
+    """把 --option 的 yes/no 或配置里的 True/False 统一成 bool"""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("yes", "true", "1", "on")
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     # 多环境：--env 在这里才解析完成。测试项目 conftest.py 顶部的 setup_env()
     # 执行得更早（conftest 导入时），那时只有 sys.argv 里的原始文本可用；
     # 这里用解析后的值再刷新一次，保证 JUSTGO_TEST_BASE_URL 与 --env 一致。
     apply_env(config.getoption("--env"))
+    # 启动前配置项（产物目录/日志/工具路径）在 import 时已固定成常量，
+    # conftest 里再赋值不会生效；这里给出明确提示，避免静默不生效难以排查。
+    for section, option, value in warn_if_startup_overridden():
+        logger.warning(
+            f"config.{section}.{option} 是运行前配置项，当前进程内改动不生效"
+            f"（当前值 {value!r}）；请写入 <项目根>/config.ini 后重启"
+        )
     # 上一轮 allure 原始结果只在这里清空：这是唯一可靠的时机。
     # 旧实现放在 import just_go 里，导致 IDE 索引、just-go --help、以及
     # 另一个进程正在跑测试时都会误删该目录（目录只读时还会让 import 失败）。
@@ -207,7 +228,10 @@ def pytest_configure(config):
         shutil.rmtree(TMP_REPORT_PATH, ignore_errors=True)
     os.makedirs(TMP_REPORT_PATH, exist_ok=True)
     config.option.allure_report_dir = TMP_REPORT_PATH
-    if config.getoption("--record") == "yes":
+    record_option = config.getoption("--record")
+    if _config_bool(
+        settings_config.record.enabled if record_option is None else record_option
+    ):
         global enable_record
         enable_record = True
         # 录屏是“整个桌面 + 单个 ffmpeg 进程”的全局资源：xdist 多个 worker 会同时
@@ -217,7 +241,10 @@ def pytest_configure(config):
                 "检测到 pytest-xdist 并行执行：录屏使用全局单例，多个 worker 会同时"
                 "录制并互相覆盖输出文件，录屏场景请保持单进程运行"
             )
-    generate_report.single_file = config.getoption("--report-single-mode") != "no"
+    single_option = config.getoption("--report-single-mode")
+    generate_report.single_file = _config_bool(
+        settings_config.report.single_mode if single_option is None else single_option != "no"
+    )
 
 
 @pytest.hookimpl(tryfirst=True)

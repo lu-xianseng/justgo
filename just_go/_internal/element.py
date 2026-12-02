@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, cast, overload
 import allure
 
 from just_go._internal.logger import logger
+from just_go._internal.settings import config
 
 __all__ = [
     "Element",
@@ -50,8 +51,7 @@ else:
     _SyncLocatorBase = _AsyncLocatorBase = object
     _SyncFrameLocatorBase = _AsyncFrameLocatorBase = object
 
-# 单个值在日志里的最大长度，避免大字典/长文本把日志刷屏
-_MAX_VALUE_LEN = 60
+# 单个值在日志里的最大长度由 config.log.max_value_len 控制（运行时读取）
 
 # 动作方法：方法名 -> (日志文案, 是否带值参数)
 _ACTION_LABELS = {
@@ -231,8 +231,8 @@ def _fmt_raw(raw):
         text = _basename(raw)
     else:
         text = str(raw)
-    if len(text) > _MAX_VALUE_LEN:
-        text = text[: _MAX_VALUE_LEN - 3] + "..."
+    if len(text) > config.log.max_value_len:
+        text = text[: config.log.max_value_len - 3] + "..."
     return text if text.startswith("[") else f'"{text}"'
 
 

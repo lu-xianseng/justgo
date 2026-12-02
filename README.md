@@ -69,7 +69,7 @@ INFO | [2346] - 接口 GET /admin-api/task/page -> 200 (71ms)
 | --- | --- |
 | 框架分离 | 测试项目不含框架源码，框架独立升级，项目之间互不影响 |
 | 一键脚手架 | `just-go init "demo[gui\|api\|all]"` 生成目录、配置、开发指南，并自动创建项目虚拟环境 |
-| 项目级配置 | 需要改浏览器/工具路径或产物目录时，在项目根自建 `config.ini` 只写要改的项；其余配置写在 `conftest.py` |
+| 项目级配置 | 所有可调项统一在 `config.ini`，并分为「运行前」（改文件后重启）与「运行时」（conftest 里改即时生效）两类，`just-go config` 可查看清单与阶段 |
 
 **写用例**
 
@@ -400,6 +400,45 @@ just-go run demo --env test
 未指定时用 `dev`。环境标识写入 `JUSTGO_ENV`，地址写入 `JUSTGO_TEST_BASE_URL`；
 你自己 export 的 `JUSTGO_TEST_BASE_URL` 优先级更高，不会被 `--env` 覆盖。
 
+### 配置怎么用
+
+框架所有可调项都在 `config.ini`，分两类：
+
+- **运行前（startup）**：浏览器/工具路径、产物目录、日志级别与轮转、录屏开关、报告模式。
+  导入时固定，**必须写 `<项目根>/config.ini`**，改完重启生效（写 conftest 不生效，会打警告）。
+- **运行时（runtime）**：接口超时重试、图像相似度门槛、`wait_for_text` 超时等。
+  每次现读，**conftest 或用例里赋值即时生效**。
+
+```ini
+# <项目根>/config.ini：只写要改的项，其余沿用框架默认
+[framework]
+browser_path = C:\Program Files\Google\Chrome\Application\chrome.exe
+[image]
+threshold = 0.90
+```
+
+```python
+# conftest.py 或用例里：运行时项直接赋值，下一次调用生效
+from just_go.config import config
+
+config.api.timeout = 60
+config.image.threshold = 0.90
+```
+
+项目自己的业务配置也能写进同一个文件，用 `config.<节>.<项>` 读取：
+
+```ini
+[project]
+default_user = admin
+```
+
+```python
+config.project.default_user        # "admin"（自定义项按字符串返回）
+```
+
+查看全部配置项、类型与阶段：`just-go config`（或 `just-go config image`）。
+优先级：显式函数参数 > conftest/用例赋值 > 项目 `config.ini` > 框架默认。
+
 ### 登录态复用
 
 ```python
@@ -432,11 +471,13 @@ def test_unstable_1001(self, page):
 - 依赖：`just-go install ffmpeg` 从 PyPI 取出内置二进制到 `~/.just-go/ffmpeg`，
   所有项目与虚拟环境共用，不需要系统预装，也不写进项目依赖
 
-### 屏幕找图（可选）
+### 屏幕找图与整图比对（可选）
 
 ```bash
 pipenv install "just-go[image]"
 ```
+
+**找图**：在一张大图（屏幕）里找小图的位置，位置敏感：
 
 ```python
 from just_go.image import find_image, wait_image
@@ -452,6 +493,31 @@ r = find_image("btn", source=(0, 0, 800, 600))       # 只搜指定屏幕区域�
 要点：`similarity` 默认 1.0，有缩放 / 抗锯齿时用 0.85~0.95；`source` 可传屏幕区域、
 截图路径、`PIL.Image` 或无参可调用对象；首次截屏自动开启 Per-Monitor DPI 感知。
 断言用 `page.assert_image("btn")` / `page.assert_not_image("tip")`。
+
+**比图**：比较两张整图的**内容**是否一致（SSIM），位置不敏感——适合渲染结果、
+截图基线。整幅图当模板丢给 `find_image` 会因平移搜索导致分数虚高，别这么用：
+
+```python
+from just_go.image import compare_image, ssim_heatmap
+
+s = compare_image("baselines/home.png", actual=png_bytes)   # 省略 actual = 截当前全屏
+print(s.ssim_worst, s.ssim_mean, s.iou, s.aspect_err)       # 主判据 + 参考指标
+
+compare_image("baselines/home.png", "actual.png", normalize=True)   # 先裁轮廓再等比归一化
+```
+
+要带自动等待 / 统一日志，用断言版：
+
+```python
+page.assert_image_similar("baselines/home.png", actual=png_bytes, threshold=0.90)
+page.assert_not_image_similar("baselines/legacy.png", threshold=0.90)   # 反向：没退化成旧版
+```
+
+主判据是 **SSIM 最差 5% 区域**的均值（整体 SSIM 会被大面积一致稀释：删掉一处结构后
+整体仍有 0.97，最差区域已降到 0.47）。默认门槛 0.50 用于「安装包式」粗比对；光照可
+控的截图基线建议 0.90+。输入支持路径 / `PIL.Image` / numpy 图像 / PNG·JPEG 字节
+（`locator.screenshot()` 的返回值可直接传）；`normalize=True` 适用于白底渲染图，
+画布大小或物体位置不同的基线也能比。差异区域用 `ssim_heatmap(...)` 出热力图。
 
 ### tag 用例筛选
 

@@ -1,11 +1,16 @@
 """配置与环境切换
+
+配置分两类（详见 just_go._internal.settings）：
+- 运行前（startup）：导入时固定，必须写 <项目根>/config.ini，改完重启生效；
+- 运行时（runtime）：每次现读，可在 conftest.py 或用例里直接改，下一次调用生效。
 """
 import os
 import sys
 
-from just_go._internal.settings import config
+from just_go._internal.settings import CONFIG_SPEC, RUNTIME, STARTUP, config, option_phase
 
-__all__ = ["config", "setup_env", "apply_env"]
+__all__ = ["config", "setup_env", "apply_env", "CONFIG_SPEC", "STARTUP", "RUNTIME",
+           "option_phase"]
 
 # 环境标识 → 被测地址；None 表示还没调用过 setup_env()
 _env_base_urls: dict = None

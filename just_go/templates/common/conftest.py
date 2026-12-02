@@ -22,11 +22,21 @@ setup_env({
 # config.run.browser_type = "chromium"   # chromium / firefox / webkit
 # config.run.storage_state = "state.json"  # 复用登录态
 
-# 注意：浏览器/工具路径、产物目录名这几项在框架导入时就被算成常量，写这里不生效。
+# 运行时项同理可以在这里改，下一次调用立即生效（无需重启）：
+# from just_go.config import config
+# config.api.timeout = 60                  # 页面级接口超时（秒）
+# config.image.threshold = 0.90            # 整图相似度断言门槛
+# config.web.wait_text_timeout = 15000     # wait_for_text 默认等待毫秒数
+
+# 注意：浏览器/工具路径、产物目录名、日志级别/轮转、录屏开关、报告模式这些
+# 「运行前（startup）」项在框架导入时就被算成常量，写这里不生效（插件会打警告）。
 # 需要改时在项目根自建 config.ini（只写要改的项）：
 #   [framework]
 #   browser_path = C:\Program Files\Google\Chrome\Application\chrome.exe
 #   log_path = logs
+#   [log]
+#   console_level = INFO
+# 用 `just-go config` 或 `just-go config image` 可查看全部配置项及其阶段。
 
 pytest_plugins = ["just_go._internal.plugin"]
 

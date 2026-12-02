@@ -12,7 +12,7 @@ from functools import wraps
 import allure
 from loguru import logger as llog
 
-from just_go._internal.settings import LOG_PATH
+from just_go._internal.settings import LOG_PATH, config
 
 # 当前用例标识（如 "L1-正确账号登录"）。由 pytest 插件在每条用例开始/结束时设置，
 # 日志 sink 的 format 通过 {extra[case]} 把它带进每一行，便于从日志区分所属用例。
@@ -20,7 +20,8 @@ _case_label: contextvars.ContextVar = contextvars.ContextVar(
     "justgo_case", default=""
 )
 
-LOG_FORMAT = "{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {extra[case]}- {message}"
+# 日志格式与轮转参数都是【运行前】配置项：sink 在 import 时就已建好，改 conftest 不生效
+LOG_FORMAT = config.log.format
 
 
 def set_case_label(label: str) -> None:
@@ -60,7 +61,7 @@ class CustomLogger:
         llog.add(
             sink=lambda msg: print(msg, end="", flush=True),
             format=LOG_FORMAT,
-            level="DEBUG",
+            level=str(config.log.console_level).upper(),
         )
 
     @staticmethod
@@ -71,9 +72,9 @@ class CustomLogger:
         llog.add(
             file_path,
             format=LOG_FORMAT,
-            level="INFO",
-            rotation="10 MB",
-            retention="7 days",
+            level=str(config.log.file_level).upper(),
+            rotation=str(config.log.rotation),
+            retention=str(config.log.retention),
         )
 
     def collect_logs(self, message):

@@ -29,6 +29,7 @@ except ImportError as e:
 from just_go._internal.api import APIRequest, AsyncAPIRequest
 from just_go._internal.element import AsyncElement, Element
 from just_go._internal.logger import logger
+from just_go._internal.settings import config
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -223,10 +224,11 @@ class SyncWebUI:
         """退出 iframe，回到主文档"""
         return self.page
 
-    def wait_for_text(self, text, timeout=10_000):
-        """等待文本出现（元素可见）"""
+    def wait_for_text(self, text, timeout=None):
+        """等待文本出现（元素可见）；timeout 为 None 时用 config.web.wait_text_timeout"""
         self.page.get_by_text(text, exact=False).first.wait_for(
-            state="visible", timeout=timeout
+            state="visible",
+            timeout=config.web.wait_text_timeout if timeout is None else timeout,
         )
 
     def get_attribute(self, locator, name):
@@ -417,10 +419,11 @@ class AsyncWebUI:
         """退出 iframe，回到主文档"""
         return self.page
 
-    async def wait_for_text(self, text, timeout=10_000):
-        """等待文本出现（元素可见）"""
+    async def wait_for_text(self, text, timeout=None):
+        """等待文本出现（元素可见）；timeout 为 None 时用 config.web.wait_text_timeout"""
         await self.page.get_by_text(text, exact=False).first.wait_for(
-            state="visible", timeout=timeout
+            state="visible",
+            timeout=config.web.wait_text_timeout if timeout is None else timeout,
         )
 
     async def get_attribute(self, locator, name):
