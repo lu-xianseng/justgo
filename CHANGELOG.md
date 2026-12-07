@@ -3,6 +3,19 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 版本号递增规则：修复 `x.y.patch+1`，新功能 `x.minor+1`，不兼容变更 `major+1`。
 
+## [0.3.8] - 2026-12-07
+
+### 修复
+- **录屏偶发「停止录屏时出错: [Errno 22] Invalid argument」（第 2 条用例起报）**：`Record.start()` 用管道接 ffmpeg 的 `stderr` 却从不读取，`stop()` 在进程已自行退出时仍往 `stdin` 写 `q`。Windows 上往已退出的子进程管道写/读会抛 `OSError(22, 'Invalid argument')`，`stop()` 只捕获 `BrokenPipeError`，于是这句「Invalid argument」成了唯一的错误信息——ffmpeg 生成的 mp4 也停在半封口状态，却没有录下 ffmpeg 自己的报错。同时，`stderr` 管道无人读取，ffmpeg 输出一多就可能写满缓冲卡住。
+  - `stderr` 改由 `tempfile.TemporaryFile` 承接（进程退出后仍可读），`stdout` 丢弃；不再有无人读取或退出后不可读的管道。
+  - `stop()` 先 `poll()`：ffmpeg 已自行退出时不再写 `stdin`，改为把 stderr 里的真实原因写进日志（退出码 + 最后一行错误），不再只剩一句 `Invalid argument`。
+  - 写 `stdin` 时进程恰好退出导致的 `OSError` 与 `BrokenPipeError` 同等处理，继续回收进程。
+  - `q` 无效时 `terminate()`，仍不退出则追加 `kill()`；未能回收时记 warning，避免残留未封口文件。
+  - 「停止录屏时出错」「旧录屏文件未能删除」改走 `logger.warning`：行为不变（只告警、不让 teardown 变成 error），但现在能在日志文件里查到（此前是 `print`，日志里查不到）。
+
+### 测试
+- 新增 5 项回归用例：ffmpeg 已退出时不写 stdin 且日志带真实原因、写入瞬间退出的 `OSError` 被吞掉、`q` 无效时兜底 `terminate`/`kill` 且不抛异常、启动参数把 `stderr` 重定向到文件而非管道、启动即失败时异常信息带 ffmpeg stderr 末行。
+
 ## [0.3.7] - 2026-12-02
 
 ### 新增

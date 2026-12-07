@@ -6,6 +6,7 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 import time
 from importlib.metadata import version
 from typing import Optional
@@ -14,6 +15,7 @@ import allure
 import pytest
 
 from just_go._internal.errors import RecordError, SoftwareNotInstallError
+from just_go._internal.logger import logger
 from just_go._internal.settings import (
     ALLURE_PATH,
     FFMPEG_PATH,
@@ -216,9 +218,6 @@ class Record:
     录屏管理器：调用 ffmpeg 抓取桌面，产出 mp4/webm。
     - Windows：gdigrab 抓取整个桌面
     - Linux：x11grab 抓取 X11 显示服务器（默认 :0，可用 DISPLAY 环境变量覆盖）
-
-    ffmpeg 由 settings.FFMPEG_PATH 解析（配置 ffmpeg_path → PATH → ~/.just-go/ffmpeg），
-    项目虚拟环境无需安装录屏相关 Python 包；缺失时运行 `just-go install ffmpeg` 装一次即可。
     """
 
     def __init__(self, framerate=None, source="desktop", out_type=None):
@@ -234,6 +233,7 @@ class Record:
         self.__process: Optional[subprocess.Popen] = None
         self.__out_file = None
         self.__recording = False
+        self.__stderr_file = None
 
     @property
     def attachment_type(self):
@@ -282,59 +282,107 @@ class Record:
         """启动录屏（ffmpeg：Windows gdigrab / Linux x11grab 抓取桌面）"""
         if not self.__recording:
             self._ensure_ffmpeg()
+            # 先清掉上一次可能残留的 stderr 临时文件，避免读串到上一条用例的报错
+            self._close_stderr_file()
             self.__out_file = os.path.join(path, self.__generate_name)
             self.__cmd = self._build_cmd(self.__out_file)
+            # stderr 交给临时文件（进程退出后仍可读），stdout 丢弃：ffmpeg 抓屏不写 stdout
+            self.__stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
             self.__process = subprocess.Popen(
                 self.__cmd,
                 stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=self.__stderr_file,
                 text=True,
             )
+            time.sleep(0.1)
             if self.__process.poll() is not None:
-                # ffmpeg 的 stderr 可能很长，只保留最后一条非空行作为失败原因
-                stderr = self.__process.stderr.read() or ""
-                lines = [ln for ln in stderr.splitlines() if ln.strip()]
-                # 启动即失败：先清掉半成品状态再抛错，否则后续 teardown 会读到
+                # 启动即失败：先取走进程与输出路径再清状态，否则后续 teardown 会读到
                 # 已退出的进程与不存在的输出路径，把问题二次放大
+                tail = self._stderr_tail()
                 proc = self.__process
                 self.__process = None
                 self.__out_file = None
-                for stream in (proc.stdin, proc.stdout, proc.stderr):
-                    try:
-                        stream.close()
-                    except (AttributeError, OSError):
-                        pass
-                raise RecordError(f"录屏启动失败: {lines[-1] if lines else 'ffmpeg 无输出'}")
-            time.sleep(0.1)
+                self._close_stream(proc.stdin)
+                self._close_stderr_file()
+                raise RecordError(f"录屏启动失败: {tail or 'ffmpeg 无输出'}")
             self.__recording = True
 
+    def _close_stream(self, stream) -> None:
+        """关闭管道流；进程已退出时 Windows 上关闭可能抛 OSError，忽略即可"""
+        try:
+            stream.close()
+        except (AttributeError, OSError):
+            pass
+
+    def _stderr_tail(self) -> str:
+        """ffmpeg stderr 的最后一条非空行；读不到时返回空串"""
+        if self.__stderr_file is None:
+            return ""
+        try:
+            self.__stderr_file.seek(0)
+            lines = [ln.strip() for ln in self.__stderr_file.read().splitlines() if ln.strip()]
+            return lines[-1] if lines else ""
+        except (OSError, ValueError):
+            return ""
+
+    def _close_stderr_file(self) -> None:
+        if self.__stderr_file is not None:
+            try:
+                self.__stderr_file.close()
+            except OSError:
+                pass
+            self.__stderr_file = None
+
     def stop(self):
-        """停止录屏（未开始录制时静默，避免 teardown 因启动失败被二次报错）"""
+        """停止录屏（未开始录制时静默，避免 teardown 因启动失败被二次报错）
+
+        ffmpeg 已自行退出时（被系统/其他进程结束、抓屏源失效等）不再写 stdin：
+        往已退出的子进程写管道在 Windows 上是 Errno 22，且写什么都不会有反应。
+        此时把 stderr 里的真实原因打到日志，比一句 "Invalid argument" 有用得多。
+        """
         if not self.__recording:
             return
+        proc = self.__process
         try:
-            self.__process.stdin.write("q\n")
-            self.__process.stdin.flush()
-            try:
-                self.__process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.__process.terminate()
-                self.__process.wait(timeout=2)
-
-        except BrokenPipeError:
-            pass
-        except Exception as e:
-            print(f"停止录屏时出错: {e}")
+            if proc is not None:
+                rc = proc.poll()
+                if rc is not None:
+                    reason = self._stderr_tail()
+                    logger.warning(
+                        f"ffmpeg 在录制期间已自行退出（退出码 {rc}），本次录屏可能不完整"
+                        + (f"：{reason}" if reason else "，ffmpeg 未输出错误信息")
+                    )
+                else:
+                    try:
+                        proc.stdin.write("q\n")
+                        proc.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        # 进程恰在写入瞬间退出：按“已退出”处理，继续等回收
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        # 不给 ffmpeg 收尾时间就会留下不封口的文件；"q" 在抓屏阻塞时
+                        # 可能读不到，这时 terminate 才是真正生效的手段
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            try:
+                                proc.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                logger.warning("录屏进程无法结束，请手动检查 ffmpeg 进程")
+        except Exception as exc:  # noqa: BLE001  停止失败不应把用例变成 error
+            logger.warning(f"停止录屏时出错：{exc}")
         finally:
             self.__recording = False
-            if self.__process is not None:
-                for stream in (self.__process.stdin, self.__process.stdout, self.__process.stderr):
-                    try:
-                        stream.close()
-                    except (AttributeError, OSError):
-                        pass
+            if proc is not None:
+                for stream in (proc.stdin, proc.stdout):
+                    self._close_stream(stream)
             self.__process = None
+            self._close_stderr_file()
 
     def restart(self, path):
         """重启录屏"""
@@ -345,7 +393,7 @@ class Record:
                 os.remove(temp)
             except OSError as exc:
                 # 文件仍被占用时删不掉，不应让 restart 整体失败
-                print(f"旧录屏文件未能删除: {exc}")
+                logger.warning(f"旧录屏文件未能删除：{exc}")
         self.start(path)
 
     @property

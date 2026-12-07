@@ -306,6 +306,12 @@ demo/
 **录屏没有产出 / 提示 ffmpeg 未安装？**
 `just-go install ffmpeg`。装到 `~/.just-go/ffmpeg` 后立即被识别，无需重开终端，所有项目共用。
 
+**日志出现「ffmpeg 在录制期间已自行退出」？**
+ffmpeg 进程还没等到 `stop()` 就先退出了（被系统/其他程序结束、抓屏设备被占用等），该条用例的录屏不完整。
+日志后面会带上 ffmpeg stderr 的最后一行，那才是真实原因；修复后正常情况不会再出现
+`停止录屏时出错: [Errno 22] Invalid argument`。
+`cache/temp/` 下遗留的 mp4 若 `ffprobe` 报 `moov atom not found`，说明是未封口的旧文件（旧版本残留），可直接删除。
+
 **Allure 报告没生成？**
 `just-go install allure`（需要 Java）。即使未装，Allure 原始结果仍保留在 `cache/report/`，装好后可手动生成。
 
