@@ -23,16 +23,24 @@ from just_go._internal.settings import (
     TEMP_PATH,
     TMP_REPORT_PATH,
     config,
+    is_parallel,
     warn_if_startup_overridden,
+    worker_id,
+    worker_temp_dir,
 )
 from just_go._internal.settings import config as settings_config
-from just_go._internal.tools import generate_report, record
+from just_go._internal.tools import PageRecorder, generate_report, record
 from just_go.config import apply_env
 
 parse_tag = ParseTag()
 enable_record = False
+# 录屏方式（page / desktop）与 desktop 模式的并行处置策略，在 pytest_configure 里解析
+record_mode = "page"
+desktop_record_on_parallel = "warn"
 # storage_state 缺失只在首次提示一次，避免每个用例启动浏览器都刷一遍警告
 _storage_state_missing_warned = False
+# desktop 录屏 + 并行 + on_desktop_parallel=error 时的报错信息，收集阶段再终止
+_desktop_parallel_error = ""
 
 
 def pytest_runtest_logstart(nodeid, location):
@@ -86,7 +94,13 @@ def pytest_runtest_teardown(item, nextitem):
 
 
 def pytest_sessionstart(session):
-    """在测试会话开始时加载所有标记数据"""
+    """在测试会话开始时加载所有标记数据。
+
+    并行时主进程已完成收集（含 tag 校验与筛选），worker 再加载一遍既浪费、
+    也会让「缺失 tag 的用例」在 worker 侧被重复过滤；这里只在主进程加载。
+    """
+    if worker_id():
+        return
     logger.info("开始加载测试用例标记数据...")
     parse_tag.load_all_test_tags(session)
 
@@ -198,6 +212,9 @@ def pytest_addoption(parser):
 def pytest_sessionfinish(session, exitstatus):
     if session.config.getoption("collectonly"):
         return
+    if worker_id():
+        # worker 退出时：把自己的结果并回主目录，再由最后退出的 worker 生成报告
+        _merge_worker_reports()
     generate_report.run()
 
 
@@ -206,6 +223,96 @@ def _config_bool(value) -> bool:
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in ("yes", "true", "1", "on")
+
+
+def _apply_worker_isolation() -> str:
+    """并行时把 allure 原始结果目录切到 worker 私有子目录，返回该目录。
+
+    必须在 pytest_configure 里改模块级常量：tools/plugin 均以
+    `from ... import TMP_REPORT_PATH` 的形式绑定，晚于此时再改就来不及了
+    （fixture 已经在用旧路径）。主进程在 sessionfinish 合并各 worker 目录。
+    """
+    global TMP_REPORT_PATH
+    if not worker_id():
+        return TMP_REPORT_PATH
+    import just_go._internal.plugin as _self
+    import just_go._internal.tools as _tools
+
+    worker_dir = worker_temp_dir(TMP_REPORT_PATH)
+    TMP_REPORT_PATH = worker_dir
+    _self.TMP_REPORT_PATH = worker_dir
+    _tools.TMP_REPORT_PATH = worker_dir
+    return worker_dir
+
+
+def _merge_worker_reports() -> None:
+    """把 worker 的 allure 原始结果并回主目录。
+
+    时序（实测）：xdist 各 worker 先各自跑完 sessionfinish 并退出，主进程
+    **最后**才执行 sessionfinish——那时全部结果都已落盘。因此 worker 退出时
+    只负责把自己的 gwN 目录搬回主目录，报告统一由主进程生成（见
+    GenerateReport._last_worker_alive）。
+    """
+    wid = worker_id()
+    if not wid or not os.path.isdir(TMP_REPORT_PATH):
+        return
+    merge_into = os.path.dirname(TMP_REPORT_PATH)  # 去掉末尾的 gwN
+    os.makedirs(merge_into, exist_ok=True)
+    for item in os.listdir(TMP_REPORT_PATH):
+        src = os.path.join(TMP_REPORT_PATH, item)
+        if not os.path.isfile(src):
+            continue
+        dst = os.path.join(merge_into, item)
+        # worker 目录里的 UUID 文件名理论上不重名；真撞上时保留两份，别静默覆盖
+        if os.path.exists(dst):
+            dst = f"{dst}.{wid}"
+        try:
+            shutil.move(src, dst)
+        except OSError as exc:
+            logger.warning(f"worker 报告结果合并失败（{src}）：{exc}")
+    shutil.rmtree(TMP_REPORT_PATH, ignore_errors=True)
+
+
+def _resolve_record_mode() -> None:
+    """解析录屏方式，并处理「桌面录屏 + 并行」的冲突。
+
+    - page（默认）：Playwright 按页面录制，每个 worker 各录各的，并行安全；
+    - desktop：ffmpeg 抓整屏，是全局单例，多个 worker 会互相覆盖视频，按
+      config.record.on_desktop_parallel 决定 warn / off / error。
+    """
+    global record_mode, desktop_record_on_parallel, enable_record
+    if not enable_record:
+        return
+    mode = (settings_config.record.mode or "page").strip().lower()
+    if mode not in ("page", "desktop"):
+        raise ConfigError(f"config.record.mode 只能是 page 或 desktop，当前值：{mode!r}")
+    record_mode = mode
+    if mode != "desktop" or not is_parallel():
+        return
+
+    policy = (settings_config.record.on_desktop_parallel or "warn").strip().lower()
+    desktop_record_on_parallel = policy
+    if policy == "off":
+        enable_record = False
+        logger.warning(
+            "并行执行 + desktop 桌面录屏：按 config.record.on_desktop_parallel=off 已关闭录屏；"
+            "需要并行录屏请改用 config.record.mode = page"
+        )
+    elif policy == "error":
+        # 不在 pytest_configure 里直接抛：xdist 会把它包成 INTERNALERROR（WorkerController），
+        # 用户看到的是一堆内部栈而不是这句提示。这里记下来，留给收集阶段用 pytest.exit 收场。
+        global _desktop_parallel_error
+        _desktop_parallel_error = (
+            "并行执行不支持 desktop 桌面录屏（多个 worker 会同时抓同一块屏、互相覆盖视频）：\n"
+            "  1) 改 config.ini [record] mode = page（推荐，按页面录制，并行安全）；\n"
+            "  2) 或改 [record] on_desktop_parallel = warn / off；\n"
+            "  3) 或去掉并行参数（config.ini [run] parallel = 0 / 不传 -n）"
+        )
+    else:
+        logger.warning(
+            "并行执行 + desktop 桌面录屏：多个 worker 会同时抓同一块屏、互相覆盖视频；"
+            "需要并行录屏请改用 config.record.mode = page"
+        )
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -224,27 +331,42 @@ def pytest_configure(config):
     # 上一轮 allure 原始结果只在这里清空：这是唯一可靠的时机。
     # 旧实现放在 import just_go 里，导致 IDE 索引、just-go --help、以及
     # 另一个进程正在跑测试时都会误删该目录（目录只读时还会让 import 失败）。
-    if os.path.isdir(TMP_REPORT_PATH):
-        shutil.rmtree(TMP_REPORT_PATH, ignore_errors=True)
-    os.makedirs(TMP_REPORT_PATH, exist_ok=True)
-    config.option.allure_report_dir = TMP_REPORT_PATH
+    #
+    # 并行时各 worker 只清自己的私有子目录（_apply_worker_isolation 已把常量
+    # 切到 gwN），主进程清主目录；否则后启动的 worker 会把先跑完的结果删掉。
+    report_dir = _apply_worker_isolation()
+    if os.path.isdir(report_dir):
+        shutil.rmtree(report_dir, ignore_errors=True)
+    os.makedirs(report_dir, exist_ok=True)
+    config.option.allure_report_dir = report_dir
     record_option = config.getoption("--record")
     if _config_bool(
         settings_config.record.enabled if record_option is None else record_option
     ):
         global enable_record
         enable_record = True
-        # 录屏是“整个桌面 + 单个 ffmpeg 进程”的全局资源：xdist 多个 worker 会同时
-        # 抓同一块屏、并把对方的输出文件当自己的删掉，这里明确提示而不是静默出错
-        if config.getoption("numprocesses", None) or os.environ.get("PYTEST_XDIST_WORKER"):
-            logger.warning(
-                "检测到 pytest-xdist 并行执行：录屏使用全局单例，多个 worker 会同时"
-                "录制并互相覆盖输出文件，录屏场景请保持单进程运行"
-            )
+    _resolve_record_mode()
     single_option = config.getoption("--report-single-mode")
     generate_report.single_file = _config_bool(
         settings_config.report.single_mode if single_option is None else single_option != "no"
     )
+
+
+def pytest_collection_finish(session):
+    """收集完成、开始跑用例前收场。
+
+    desktop 录屏 + 并行 + on_desktop_parallel=error 时：xdist 下主进程不经过
+    这里（收集由 worker 侧共享），且 worker 里 pytest.exit 会让 worker 崩溃
+    （"worker 'gw0' crashed"），所以在这里把录屏直接关掉并给出可读提示，
+    不让整轮测试以崩溃收场。
+    """
+    if not _desktop_parallel_error:
+        return
+    global enable_record, record_mode
+    enable_record = False
+    record_mode = "page"  # 不实际录桌面，避免多个 worker 抢屏
+    logger.error(_desktop_parallel_error)
+    logger.warning("本次已自动跳过录屏，用例继续执行")
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -310,24 +432,41 @@ def pytest_runtest_makereport(item, call):
             except Exception as e:
                 logger.error(f"无法添加附件: {e}")
 
-    if report.when == "teardown" and "page" in item.funcargs:
-        # 取走而不是只读：文件删不掉时，下一条用例的 teardown 不会再 attach 同一个视频
-        video_file = record.take_record_file()
-        if video_file:
-            if getattr(item, "_justgo_failed", False):
-                allure.attach.file(
-                    video_file,
-                    name="Test Record",
-                    attachment_type=record.attachment_type,
-                )
-            try:
-                os.remove(video_file)
-            except Exception:
-                time.sleep(2)
-                try:
-                    os.remove(video_file)
-                except OSError:
-                    logger.warning(f"录屏文件未能删除，已保留: {video_file}")
+    # 录屏附件在 fixture 的 finally 里统一处理（页面/桌面两种模式共用）：
+    # 同步与异步 API 取视频文件的方式不同，放在这里拿不到异步 loop。
+    # 见 _page_record_done / _attach_desktop_record。
+
+
+def _attach_desktop_record(item) -> None:
+    """desktop 模式：把 ffmpeg 录屏挂进报告并删除文件。
+
+    在 fixture 的 finally 里调用（此时 `record.stop()` 已让 ffmpeg 收尾落盘）。
+    用 `take_record_file()` 取走而不是只读：Windows 上文件删不掉时，下一条用例
+    的 teardown 不会把同一条视频重复 attach 进报告。
+    """
+    video_file = record.take_record_file()
+    if not video_file:
+        return
+    failed = bool(getattr(item, "_justgo_failed", False))
+    on_failure_only = (settings_config.record.attach_on or "failure").strip().lower() != "always"
+    if not on_failure_only or failed:
+        try:
+            allure.attach.file(
+                video_file,
+                name="Test Record",
+                attachment_type=record.attachment_type,
+            )
+        except Exception as exc:  # noqa: BLE001  附件失败不应改变用例结果
+            logger.warning(f"录屏文件未能写入报告：{video_file}（{exc}）")
+    try:
+        os.remove(video_file)
+    except Exception:
+        # 刚 stop 的 ffmpeg 可能还没释放句柄，重试一次再放弃
+        time.sleep(2)
+        try:
+            os.remove(video_file)
+        except OSError:
+            logger.warning(f"录屏文件未能删除，已保留: {video_file}")
 
 
 def _page_setup() -> dict:
@@ -437,7 +576,64 @@ def _dump_running_loop() -> None:
         )
 
 
-def _sync_page_lifecycle(page_setup: dict):
+def _record_dir_for_worker() -> str:
+    """页面录制的输出目录（按 worker 隔离，避免并行时互相删文件）"""
+    return worker_temp_dir(os.path.join(TEMP_PATH, "video"))
+
+
+def _cleanup_video_dir(recorder: PageRecorder | None) -> None:
+    """删空的视频目录：否则每轮运行都在 cache/temp/video/gwN 下留一堆空壳目录"""
+    if recorder is None:
+        return
+    for path in (recorder.out_dir, os.path.dirname(recorder.out_dir)):
+        try:
+            os.rmdir(path)  # 只在空目录时成功，有残留文件时保留
+        except OSError:
+            pass
+
+
+def _start_page_record(page_setup: dict) -> PageRecorder | None:
+    """按配置把 Playwright 页面录制参数注入 context，并返回录制器。
+
+    page 模式只是往 new_context 里塞 record_video_dir（不需要 ffmpeg 进程，
+    失败也不该让用例起不来）；desktop 模式返回 None，由调用方走 ffmpeg。
+    """
+    if not enable_record or record_mode != "page":
+        return None
+    out_dir = _record_dir_for_worker()
+    os.makedirs(out_dir, exist_ok=True)
+    try:
+        size = PageRecorder.parse_size(settings_config.record.video_size)
+    except ValueError as exc:
+        logger.warning(f"{exc}；本次按窗口实际大小录制")
+        size = None
+    recorder = PageRecorder(out_dir, size)
+    page_setup["context"].update(recorder.context_kwargs())
+    return recorder
+
+
+def _page_record_done(recorder: PageRecorder | None, item, resolve=None) -> None:
+    """用例结束：把已落盘的页面录制挂进报告，再删除文件。
+
+    必须在 context.close() **之后**调用（Playwright 关页面时才写盘），
+    且要在失败截图之后（截图需要页面仍然打开）。`resolve` 是异步模式下
+    `video.path()` 的协程解析入口；同步模式留空即可。
+    """
+    if recorder is None:
+        return
+    failed = bool(getattr(item, "_justgo_failed", False))
+    on_failure_only = (settings_config.record.attach_on or "failure").strip().lower() != "always"
+    paths = recorder.attach(on_failure_only, failed, resolve=resolve)
+    recorder.clear()
+    for path in paths:
+        try:
+            os.remove(path)
+        except OSError as exc:
+            logger.warning(f"录屏文件未能删除，已保留：{path}（{exc}）")
+    _cleanup_video_dir(recorder)
+
+
+def _sync_page_lifecycle(page_setup: dict, request=None):
     """同步模式：playwright.sync_api 单进程驱动（原有方式）"""
     from playwright.sync_api import sync_playwright
 
@@ -449,6 +645,7 @@ def _sync_page_lifecycle(page_setup: dict):
     browser = None
     context = None
     recording = False
+    page_recorder = _start_page_record(page_setup)
     try:
         # rerun 会把首次失败的原因覆盖成随后的 loop 残留错误，这里先落一条完整栈，
         # 保证 --reruns>0 时日志里仍能看到真正的失败原因。
@@ -456,8 +653,10 @@ def _sync_page_lifecycle(page_setup: dict):
         browser = getattr(driver, browser_type).launch(**launch_kwargs)
         context = browser.new_context(**context_kwargs)
         _page = context.new_page()
+        if page_recorder is not None:
+            page_recorder.watch(context)
         os.makedirs(TEMP_PATH, exist_ok=True)
-        if enable_record:
+        if enable_record and record_mode == "desktop":
             try:
                 record.start(TEMP_PATH)
                 recording = True
@@ -487,6 +686,9 @@ def _sync_page_lifecycle(page_setup: dict):
                 context.close()
             except Exception:
                 pass
+        # 页面录制要在 context 关闭（文件落盘）之后、driver.stop() 之前取：
+        # driver 一停，video.path() 会报 "Event loop is closed"
+        _page_record_done(page_recorder, request.node if request else None)
         if browser is not None:
             try:
                 browser.close()
@@ -497,6 +699,8 @@ def _sync_page_lifecycle(page_setup: dict):
                 driver.stop()
             except Exception:
                 pass
+        if recording:
+            _attach_desktop_record(request.node if request else None)
 
 
 def _async_page_lifecycle(request, page_setup: dict):
@@ -516,6 +720,7 @@ def _async_page_lifecycle(request, page_setup: dict):
     browser = None
     context = None
     recording = False
+    page_recorder = _start_page_record(page_setup)
     try:
         driver = loop.run_until_complete(async_playwright().start())
         browser = loop.run_until_complete(
@@ -523,8 +728,10 @@ def _async_page_lifecycle(request, page_setup: dict):
         )
         context = loop.run_until_complete(browser.new_context(**context_kwargs))
         _page = loop.run_until_complete(context.new_page())
+        if page_recorder is not None:
+            page_recorder.watch(context)
         os.makedirs(TEMP_PATH, exist_ok=True)
-        if enable_record:
+        if enable_record and record_mode == "desktop":
             try:
                 record.start(TEMP_PATH)
                 recording = True
@@ -548,6 +755,12 @@ def _async_page_lifecycle(request, page_setup: dict):
                 loop.run_until_complete(context.close())
             except Exception:
                 pass
+        # 异步 API 的 video.path() 是协程，必须在 loop 关闭前、driver 停止前解析
+        _page_record_done(
+            page_recorder,
+            request.node,
+            resolve=lambda video: loop.run_until_complete(video.path()),
+        )
         if browser is not None:
             try:
                 loop.run_until_complete(browser.close())
@@ -558,6 +771,8 @@ def _async_page_lifecycle(request, page_setup: dict):
                 loop.run_until_complete(driver.stop())
             except Exception:
                 pass
+        if recording:
+            _attach_desktop_record(request.node)
         try:
             loop.close()
         except Exception:
@@ -574,7 +789,7 @@ def _pw_page(request):
     if inspect.iscoroutinefunction(request.node.obj):
         yield from _async_page_lifecycle(request, page_setup)
     else:
-        yield from _sync_page_lifecycle(page_setup)
+        yield from _sync_page_lifecycle(page_setup, request)
 
 
 @pytest.fixture

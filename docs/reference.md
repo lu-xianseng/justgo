@@ -29,10 +29,44 @@
 | `--record=yes\|no` | 录屏开关（也可写在项目 `pytest.ini`）；都不传时用 `config.record.enabled` |
 | `--report-single-mode=yes\|no` | `yes` 单文件 HTML（默认）/ `no` 目录模式；不传时用 `config.report.single_mode` |
 | `--reruns=<n>` / `--reruns-delay=<s>` | 失败重试次数与间隔 |
+| `-n <N>` / `--parallel <N>` | 并行执行（pytest-xdist）的 worker 数，`0` 表示不并行；不传时用 `config.run.parallel` |
+| `--dist <load\|loadfile>` | 并行分配方式：按用例 / 按文件（也可用 `config.run.parallel_dist`） |
 | `--collect-only` | 只收集不执行 |
 
 `run` 会用被测项目的独立 pipenv 虚拟环境执行（项目根有 `Pipfile` 且环境已创建时），
 否则回退到当前 Python 环境。设置 `JUSTGO_SKIP_PROJECT_VENV=1` 可强制用当前环境。
+
+### 并行执行（pytest-xdist）
+
+```bash
+just-go run myproj -n 4                     # 临时 4 个 worker
+just-go run myproj --record=yes -n 4        # 并行 + 录屏
+```
+
+或写进项目 `config.ini`（命令行优先）：
+
+```ini
+[run]
+parallel = 4
+parallel_dist = load
+```
+
+框架已自动处理并行下的三处共享资源，项目侧不需要写任何隔离代码：
+
+| 资源 | 处理方式 |
+| --- | --- |
+| allure 原始结果 | 每个 worker 写自己的 `cache/report/gwN/`，退出时并回主目录；只由最后收尾的 worker 生成**一份**报告 |
+| 日志文件 | 文件名带 worker 标识（`<时间>-gw0.log`），不会互相覆盖 |
+| 页面录制 | 每个 worker 输出到 `cache/temp/video/gwN/`，互不干扰 |
+
+派发顺序依赖 `load`（按用例）时，同一文件里的用例可能分到不同 worker；需要
+「同文件同 worker」时用 `--dist loadfile`。
+
+**录屏与并行**：默认的 `page` 模式（Playwright 按页面录制）并行安全——每个标签页、
+每个弹窗各录一段，报告里表现为该用例下的多个视频附件。
+`desktop` 模式（ffmpeg 录整个桌面）是全局资源，并行会互相覆盖，按
+`config.record.on_desktop_parallel` 处理：`warn` 照常告警、`off` 自动关闭录屏、
+`error` 关闭录屏并打出原因。
 
 ### `just-go install`
 
@@ -115,6 +149,8 @@
 | | `show_browser` | runtime | `True` 显示窗口 / `False` 无头 |
 | | `browser_type` | runtime | `chromium` / `firefox` / `webkit` |
 | | `storage_state` | runtime | 登录态文件路径，留空不启用 |
+| | `parallel` | startup | 并行 worker 数，`0` = 不并行（`-n` 优先） |
+| | `parallel_dist` | startup | 用例分配方式：`load`（按用例）/ `loadfile`（按文件） |
 | `log` | `format` / `console_level` / `file_level` / `rotation` / `retention` | startup | 日志格式、级别、轮转（sink 在导入时建好） |
 | | `max_value_len` | runtime | 写进日志的单个值最大长度，超出截断 |
 | `image` | `similarity` / `retries` / `retry_interval` | runtime | `find_image` 默认相似度门槛、重试次数与间隔 |
@@ -127,7 +163,11 @@
 | `http` | `timeout` / `retry_times` / `retry_delay` | runtime | 独立 HTTP 封装默认超时、重试次数与间隔（秒） |
 | `web` | `wait_text_timeout` | runtime | `wait_for_text` 默认等待毫秒数 |
 | `record` | `enabled` | startup | 是否录屏（`pytest.ini` 的 `--record` 优先） |
-| | `framerate` / `out_type` | runtime | 抓屏帧率 / 输出格式（`mp4` / `webm`） |
+| | `mode` | runtime | `page` Playwright 按页面录制（默认，并行安全）/ `desktop` ffmpeg 录桌面 |
+| | `on_desktop_parallel` | runtime | desktop 模式遇并行：`warn` / `off`（自动关闭）/ `error`（跳过录屏并报错） |
+| | `framerate` / `out_type` | runtime | desktop 模式的抓屏帧率 / 输出格式（`mp4` / `webm`） |
+| | `video_size` | runtime | page 模式录制分辨率（`1280x720`），留空按窗口实际大小 |
+| | `attach_on` | runtime | 录屏附件写入报告时机：`failure`（默认）/ `always` |
 | `report` | `single_mode` | startup | 单文件报告模式（`--report-single-mode` 优先） |
 
 改 `config.ini` 后需重启进程才生效；运行时项也可以在 `conftest.py` 里直接赋值：
@@ -264,7 +304,9 @@ demo/
 - **平台** Windows / Linux（Linux 桌面录屏需 X11 环境）
 - **浏览器** `just-go install playwright` 自动装 Chromium，也可在 `config.framework.browser_path` 指向本机 Chrome / Edge
 - **Allure 报告** 需要 Java：`just-go install allure` 会自动尝试安装 JDK
-- **ffmpeg** 录屏需要：`just-go install ffmpeg` 一次安装，所有项目共用
+- **ffmpeg** `desktop` 桌面录屏需要：`just-go install ffmpeg` 一次安装，所有项目共用。
+  默认的 `page` 页面录制不需要它，用的是 `just-go install playwright` 顺带安装的
+  Playwright 专用 ffmpeg 二进制
 - **图像识别** 可选依赖：`pipenv install "just-go[image]"`（numpy / opencv-python-headless / pillow / mss）
 
 ### 图像能力分工（`just_go.image`）
@@ -304,7 +346,18 @@ demo/
 ## 常见问题
 
 **录屏没有产出 / 提示 ffmpeg 未安装？**
-`just-go install ffmpeg`。装到 `~/.just-go/ffmpeg` 后立即被识别，无需重开终端，所有项目共用。
+先确认 `config.record.mode`：
+- `page`（默认）：不需要系统 ffmpeg，需要 Playwright 自带的编码器——`just-go install playwright`
+  （会顺带执行 `playwright install ffmpeg`）。报 `Video rendering requires ffmpeg binary`
+  就是这个缺了。
+- `desktop`：`just-go install ffmpeg`。装到 `~/.just-go/ffmpeg` 后立即被识别，无需重开终端。
+
+**并行（`-n`）下录屏呢？**
+`page` 模式可并行，每个标签页/弹窗各一段视频；`desktop` 模式不行，按
+`config.record.on_desktop_parallel`（`warn` / `off` / `error`）处理，详见「并行执行」一节。
+
+**只看到失败用例的视频，通过的没有？**
+默认 `config.record.attach_on = failure`。改成 `always` 后每条用例都附视频（报告会变大）。
 
 **日志出现「ffmpeg 在录制期间已自行退出」？**
 ffmpeg 进程还没等到 `stop()` 就先退出了（被系统/其他程序结束、抓屏设备被占用等），该条用例的录屏不完整。

@@ -12,7 +12,7 @@ from functools import wraps
 import allure
 from loguru import logger as llog
 
-from just_go._internal.settings import LOG_PATH, config
+from just_go._internal.settings import LOG_PATH, config, worker_id
 
 # 当前用例标识（如 "L1-正确账号登录"）。由 pytest 插件在每条用例开始/结束时设置，
 # 日志 sink 的 format 通过 {extra[case]} 把它带进每一行，便于从日志区分所属用例。
@@ -37,7 +37,11 @@ def _patch_case(record) -> None:
 
 class CustomLogger:
     def __init__(self, log_path=LOG_PATH):
-        log_name = f"{time.strftime('%Y-%m-%d-%H-%M-%S', time.localtime())}.log"
+        # 文件名带 worker 标识：xdist 各 worker 几乎同时启动，秒级时间戳会重名，
+        # 多个进程写同一个文件会互相截断/串行内容
+        wid = worker_id()
+        stamp = time.strftime("%Y-%m-%d-%H-%M-%S", time.localtime())
+        log_name = f"{stamp}-{wid}.log" if wid else f"{stamp}.log"
         os.makedirs(log_path, exist_ok=True)
         llog.remove()
         llog.configure(patcher=_patch_case)

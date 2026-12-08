@@ -267,3 +267,150 @@ def test_start_failure_reports_ffmpeg_stderr(tmp_path, monkeypatch):
     assert "Cannot find a device" in str(excinfo.value)
     assert rec._Record__process is None
     assert rec._Record__stderr_file is None
+
+
+# ---------------------------------------------------------------------------
+# PageRecorder：Playwright 按页面录制（并行安全的默认录屏方式）
+# ---------------------------------------------------------------------------
+
+class _FakeVideo:
+    def __init__(self, path):
+        self._path = path
+        self.calls = 0
+
+    def path(self):
+        self.calls += 1
+        return self._path
+
+
+class _FakePage:
+    def __init__(self, video):
+        self.video = video
+
+
+class _FakeContext:
+    def __init__(self, pages=None):
+        self.pages = list(pages or [])
+        self._handlers = []
+
+    def on(self, event, handler):
+        assert event == "page"
+        self._handlers.append(handler)
+
+    def emit_page(self, page):
+        self.pages.append(page)
+        for h in self._handlers:
+            h(page)
+
+
+def test_parse_size_variants():
+    assert tools.PageRecorder.parse_size("1280x720") == {"width": 1280, "height": 720}
+    assert tools.PageRecorder.parse_size("1024 * 768") == {"width": 1024, "height": 768}
+    assert tools.PageRecorder.parse_size("") is None
+    assert tools.PageRecorder.parse_size(None) is None
+    with pytest.raises(ValueError, match="video_size"):
+        tools.PageRecorder.parse_size("big")
+
+
+def test_context_kwargs_only_include_record_dir(tmp_path):
+    rec = tools.PageRecorder(str(tmp_path), None)
+    assert rec.context_kwargs() == {"record_video_dir": str(tmp_path)}
+    rec = tools.PageRecorder(str(tmp_path), {"width": 800, "height": 600})
+    assert rec.context_kwargs()["record_video_size"] == {"width": 800, "height": 600}
+
+
+def test_watch_tracks_popped_up_pages(tmp_path):
+    """弹窗页会被用例关掉，之后从 ctx.pages 查不到，所以出现时就要存 Video 句柄"""
+    main = _FakePage(_FakeVideo(str(tmp_path / "main.webm")))
+    ctx = _FakeContext([main])
+    rec = tools.PageRecorder(str(tmp_path))
+    rec.watch(ctx)
+
+    popup = _FakePage(_FakeVideo(str(tmp_path / "popup.webm")))
+    ctx.emit_page(popup)
+    ctx.pages.remove(popup)  # 模拟弹窗被关闭
+
+    assert [p for p, _ in rec._PageRecorder__videos] == [main, popup]
+    assert rec._PageRecorder__main_page is main
+
+
+class _FakeAttach:
+    """替换 allure.attach：记录 attach.file 的调用"""
+
+    def __init__(self, sink):
+        self.file = self._file
+        self._sink = sink
+
+    def _file(self, path, name, attachment_type):
+        self._sink.append(name)
+
+
+class _FakeAttachType:
+    WEBM = "webm"
+
+
+def _fake_allure(sink):
+    class _Allure:
+        attachment_type = _FakeAttachType()
+        attach = _FakeAttach(sink)
+
+    return _Allure
+
+
+def test_attach_failure_only_skips_attaching_but_returns_paths(tmp_path, monkeypatch):
+    main_video = tmp_path / "main.webm"
+    popup_video = tmp_path / "popup.webm"
+    main_video.write_bytes(b"1")
+    popup_video.write_bytes(b"2")
+
+    attached = []
+    monkeypatch.setattr(tools, "allure", _fake_allure(attached))
+    main = _FakePage(_FakeVideo(str(main_video)))
+    popup = _FakePage(_FakeVideo(str(popup_video)))
+    ctx = _FakeContext([main])
+    rec = tools.PageRecorder(str(tmp_path))
+    rec.watch(ctx)
+    ctx.emit_page(popup)
+
+    paths = rec.attach(on_failure_only=True, failed=False)
+    assert sorted(paths) == sorted([str(main_video), str(popup_video)])
+    assert attached == []
+
+    paths = rec.attach(on_failure_only=True, failed=True)
+    assert len(paths) == 2
+    assert attached == ["Test Record", "Test Record (page 2)"]
+
+
+def test_attach_always_attaches_and_uses_resolver(tmp_path, monkeypatch):
+    video_path = tmp_path / "v.webm"
+    video_path.write_bytes(b"x")
+    names = []
+    monkeypatch.setattr(tools, "allure", _fake_allure(names))
+
+    video = _FakeVideo(str(video_path))
+    ctx = _FakeContext([_FakePage(video)])
+    rec = tools.PageRecorder(str(tmp_path))
+    rec.watch(ctx)
+
+    resolved = []
+    paths = rec.attach(on_failure_only=False, failed=False,
+                       resolve=lambda v: resolved.append(v) or str(video_path))
+    assert paths == [str(video_path)]
+    assert names == ["Test Record"]
+    assert resolved == [video]          # 异步 API 走 resolve，而不是直接调 video.path()
+    assert video.calls == 0
+
+
+def test_attach_skips_unwritten_video(tmp_path, monkeypatch):
+    """页面没关/文件未落盘时 video.path() 抛异常，不应让 teardown 失败"""
+    attached = []
+    monkeypatch.setattr(tools, "allure", _fake_allure(attached))
+
+    class _BrokenVideo:
+        def path(self):
+            raise RuntimeError("not saved yet")
+
+    rec = tools.PageRecorder(str(tmp_path))
+    rec.watch(_FakeContext([_FakePage(_BrokenVideo())]))
+    assert rec.attach(on_failure_only=False, failed=True) == []
+    assert attached == []

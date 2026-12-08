@@ -7,6 +7,8 @@ name = "pypi"
 just-go = "*"
 pytest = ">=8.3.4"
 pytest-rerunfailures = "*"
+# 并行执行（just-go run -n N / config.ini [run] parallel）依赖 pytest-xdist
+pytest-xdist = "*"
 allure-python-commons = ">=2.13.5"
 allure-pytest = ">=2.13.5"
 loguru = ">=0.7.3"

@@ -63,7 +63,7 @@ def test_cmd_run_uses_project_venv(tmp_path, monkeypatch):
         cli.shutil, "which", lambda name: "pipenv" if name == "pipenv" else None
     )
     monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: calls.append((a, k)) or FakeResult())
-    args = SimpleNamespace(target=str(proj), output=None, pytest_args=[])
+    args = SimpleNamespace(target=str(proj), output=None, pytest_args=[], parallel=None)
     cli.cmd_run(args)
     pos_args, kwargs = calls[0]
     cmd = pos_args[0]
@@ -83,7 +83,7 @@ def test_cmd_run_fallback_to_framework(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(cli, "_project_venv_path", lambda root: None)
     monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: calls.append((a, k)) or FakeResult())
-    args = SimpleNamespace(target=str(proj), output=None, pytest_args=[])
+    args = SimpleNamespace(target=str(proj), output=None, pytest_args=[], parallel=None)
     cli.cmd_run(args)
     pos_args, kwargs = calls[0]
     cmd = pos_args[0]

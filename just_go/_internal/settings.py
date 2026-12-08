@@ -66,6 +66,12 @@ CONFIG_SPEC: Dict[Tuple[str, str], Tuple[str, Any, str, str]] = {
     ("run", "storage_state"): (
         "str", "", RUNTIME, "登录态文件路径，留空不启用（启动浏览器时读取）"
     ),
+    ("run", "parallel"): (
+        "int", 0, STARTUP, "并行 worker 数，0=不并行（just-go run 启动 pytest 前读取）"
+    ),
+    ("run", "parallel_dist"): (
+        "str", "load", STARTUP, "xdist 用例分配方式：load（按用例）/ loadfile（按文件）"
+    ),
     # ---- [log] ----
     ("log", "format"): (
         "str",
@@ -107,8 +113,24 @@ CONFIG_SPEC: Dict[Tuple[str, str], Tuple[str, Any, str, str]] = {
     ("record", "enabled"): (
         "bool", False, STARTUP, "是否录屏（pytest.ini 的 --record 优先）"
     ),
-    ("record", "framerate"): ("int", 10, RUNTIME, "ffmpeg 抓屏帧率"),
-    ("record", "out_type"): ("str", "mp4", RUNTIME, "录屏格式 mp4 / webm"),
+    ("record", "mode"): (
+        "str", "page", RUNTIME,
+        "录屏方式：page=Playwright 按页面录制（并行安全，默认）/ desktop=ffmpeg 录整个桌面",
+    ),
+    ("record", "on_desktop_parallel"): (
+        "str", "warn", RUNTIME,
+        "desktop 模式遇到并行时：warn=照常录但告警 / off=自动关闭录屏 / error=关闭录屏并说明原因",
+    ),
+    ("record", "framerate"): ("int", 10, RUNTIME, "desktop 模式 ffmpeg 抓屏帧率"),
+    ("record", "out_type"): ("str", "mp4", RUNTIME, "desktop 模式输出格式 mp4 / webm"),
+    ("record", "video_size"): (
+        "str", "1280x720", RUNTIME,
+        "page 模式录制分辨率（宽x高），留空=按窗口实际大小",
+    ),
+    ("record", "attach_on"): (
+        "str", "failure", RUNTIME,
+        "录屏附件写入报告的时机：failure=仅失败用例 / always=每条用例",
+    ),
     # ---- [report] ----
     ("report", "single_mode"): (
         "bool", True, STARTUP, "报告单文件模式（pytest.ini 的 --report-single-mode 优先）"
@@ -165,6 +187,21 @@ class SectionWrapper:
         spec = CONFIG_SPEC.get((self._name, name))
         self._cache[name] = _convert(value, spec[0]) if spec else value
         self._assigned.add(name)
+
+    def __delattr__(self, name: str) -> None:
+        """撤销代码赋值，回落到 config.ini 里的值（便于测试恢复现场）"""
+        if name.startswith("_"):
+            object.__delattr__(self, name)
+            return
+        _cache = object.__getattribute__(self, "_cache")
+        if name not in _cache:
+            raise AttributeError(f"配置节 '{self._name}' 中没有配置项 '{name}'")
+        if (self._name, name) in CONFIG_SPEC:
+            # 重新按文件值解析，而不是留下被覆盖后的缓存
+            self._parse_and_cache(name)
+        else:
+            _cache.pop(name, None)
+        self._assigned.discard(name)
 
     def _parse_and_cache(self, option: str) -> None:
         """解析配置值并缓存结果（按 CONFIG_SPEC 声明类型转换）"""
@@ -407,3 +444,42 @@ FFMPEG_PATH = _resolve_ffmpeg_path()
 # 图像识别模板图的解析根：就是测试项目根目录。
 # 模板图放哪、用什么目录名由用户自己拼（如 "images/btn"、"assets/img/btn"），框架不预设目录。
 IMAGE_PATH = ROOTDIR
+
+
+def worker_id() -> str:
+    """当前 xdist worker 标识（"gw0" / "gw1" …）；主进程 / 串行运行返回空串。
+
+    xdist 通过环境变量把 worker 标识传给子进程，因此在模块导入阶段（conftest
+    顶部）就能拿到，不必等 pytest 参数解析——这是各 worker 隔离产物目录的前提。
+    """
+    return os.environ.get("PYTEST_XDIST_WORKER") or ""
+
+
+def is_parallel() -> bool:
+    """是否正在并行执行：worker 进程，或主进程以 -n / --numprocesses 启动了多个 worker。
+
+    只看环境变量不够——主进程没有 PYTEST_XDIST_WORKER，但它的命令行里带着 -n，
+    录屏冲突、报告收敛这类判断都发生在主进程的 pytest_configure 里。
+    """
+    if worker_id():
+        return True
+    import sys
+
+    for index, arg in enumerate(sys.argv):
+        if arg in ("-n", "--numprocesses"):
+            return index + 1 < len(sys.argv) and sys.argv[index + 1] not in ("0", "1")
+        if arg.startswith(("-n", "--numprocesses=")):
+            value = arg.split("=", 1)[1] if "=" in arg else arg[2:]
+            if value.isdigit():
+                return int(value) not in (0, 1)
+    return False
+
+
+def worker_temp_dir(base: str) -> str:
+    """把产物目录按 worker 分隔：并行时返回 <base>/gwN，串行时原样返回 base。
+
+    多个 worker 共用一个目录会互相删文件（allure 原始结果、录屏、失败截图都
+    写在这里），因此并行时每个 worker 必须有独立子目录，由主进程收尾合并。
+    """
+    wid = worker_id()
+    return os.path.join(base, wid) if wid else base

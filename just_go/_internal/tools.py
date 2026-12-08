@@ -127,7 +127,25 @@ class GenerateReport:
                 f.write(f"{_k}={_v}\n")
         return allure_env
 
+    def _last_worker_alive(self) -> bool:
+        """并行收尾用：只由主进程生成报告。
+
+        xdist 的时序是：所有 worker 先各自跑完 sessionfinish 并退出，**主进程
+        最后才**执行 sessionfinish——实测 4 worker 时主进程看到全部结果时
+        worker 早已退出。因此让主进程（没有 PYTEST_XDIST_WORKER）生成报告，
+        既不会缺少结果，也不需要跨进程登记/锁/等待（那套会拖到 120 秒超时）。
+        """
+        if os.environ.get("PYTEST_XDIST_WORKER"):
+            return False  # worker 只负责把自己的结果并回主目录
+        return True
+
     def run(self):
+        # worker 不生成报告；主进程在所有人都退出后生成唯一一份完整报告。
+        if not self._last_worker_alive():
+            return
+        self._generate()
+
+    def _generate(self):
         self.set_report_env()
         if not ALLURE_PATH:
             # allure 工具未安装（外部工具，与框架解耦）：降级为只保留 allure 原始结果
@@ -215,9 +233,12 @@ _OUTPUT_PROFILES = {
 
 class Record:
     """
-    录屏管理器：调用 ffmpeg 抓取桌面，产出 mp4/webm。
+    桌面录屏管理器（`config.record.mode = desktop` 时使用）：调用 ffmpeg 抓取桌面，产出 mp4/webm。
     - Windows：gdigrab 抓取整个桌面
     - Linux：x11grab 抓取 X11 显示服务器（默认 :0，可用 DISPLAY 环境变量覆盖）
+
+    桌面录制是「整个屏幕 + 单个 ffmpeg 进程」的全局资源，不支持 pytest-xdist 并行；
+    默认的页面录制见 :class:`PageRecorder`。
     """
 
     def __init__(self, framerate=None, source="desktop", out_type=None):
@@ -417,3 +438,107 @@ class Record:
 
 
 record = Record()
+
+
+# Playwright 录制的原始文件是 webm（vp8），附件类型固定
+_VIDEO_ATTACHMENT_TYPE = allure.attachment_type.WEBM
+
+
+class PageRecorder:
+    """Playwright 按页面录制：每条用例的 context 打开 `record_video_dir`。
+
+    与「ffmpeg 录整个桌面」的关键差异：
+    - 由浏览器自己抓页面，**每个 Page 各录一段**（新标签 / window.open 弹窗
+      都有独立文件），因此并行 worker 互不抢屏，天然可配合 pytest-xdist；
+    - 录的是页面内容，不含浏览器边框与系统级弹窗；
+    - 不依赖 ffmpeg 可执行文件，依赖 Playwright 自带的 ffmpeg（`playwright install ffmpeg`）。
+
+    Playwright 的视频**在页面关闭时才落盘**，所以这里只负责：
+    1. 解析录制参数（目录 / 分辨率）；
+    2. 收集 `Video` 句柄；
+    3. 页面关闭后把已落盘的文件转成附件。
+    """
+
+    def __init__(self, out_dir: str, video_size=None):
+        self.__out_dir = out_dir
+        self.__video_size = video_size
+        self.__videos = []  # [(page, Video)]
+        self.__main_page = None
+
+    @property
+    def out_dir(self) -> str:
+        """本次录制的输出目录（清理空目录时用）"""
+        return self.__out_dir
+
+    @staticmethod
+    def parse_size(value) -> Optional[dict]:
+        """把 "1280x720" 解析成 Playwright 的 record_video_size；留空返回 None"""
+        text = str(value or "").strip().lower()
+        if not text:
+            return None
+        m = re.match(r"^(\d+)\s*[x*]\s*(\d+)$", text)
+        if not m:
+            raise ValueError(f"config.record.video_size 需为 宽x高，如 1280x720，当前值：{value!r}")
+        return {"width": int(m.group(1)), "height": int(m.group(2))}
+
+    def context_kwargs(self) -> dict:
+        """返回要合并进 new_context() 的录制参数"""
+        kwargs = {"record_video_dir": self.__out_dir}
+        if self.__video_size:
+            kwargs["record_video_size"] = self.__video_size
+        return kwargs
+
+    def watch(self, context) -> None:
+        """收集 context 内已存在的页面，并持续跟踪之后新出现的页面（弹窗/新标签）。
+
+        `context.pages` 只反映「当前还活着」的页面；弹窗被用例关闭后就查不到了，
+        所以出现时就要把 Video 句柄存下来。
+        """
+        for page in context.pages:
+            self._add(page)
+        if self.__main_page is None and context.pages:
+            self.__main_page = context.pages[0]
+        context.on("page", self._add)
+
+    def _add(self, page) -> None:
+        if page is None:
+            return
+        if self.__main_page is None:
+            self.__main_page = page
+        if all(p is not page for p, _ in self.__videos):
+            self.__videos.append((page, page.video))
+
+    def attach(self, on_failure_only: bool, failed: bool, resolve=None) -> list:
+        """把已落盘的录制文件挂到 allure，返回所有可用的文件路径。
+
+        返回的是**全部已落盘文件**，而不是只返回 attach 成功的那些：调用方需要
+        据此删除，否则未 attach 的视频（用例通过时）会一直堆在 cache 目录里。
+
+        `resolve` 用于异步 API：`video.path()` 在 async 模式下返回协程，
+        由调用方传入 `lambda video: loop.run_until_complete(video.path())`。
+        """
+        found = []
+        for index, (page, video) in enumerate(self.__videos):
+            if video is None:
+                continue
+            try:
+                path = resolve(video) if resolve else video.path()
+            except Exception as exc:  # noqa: BLE001  页面未关闭/文件未落盘
+                logger.debug(f"录屏文件尚不可用（第 {index + 1} 个页面）：{exc}")
+                continue
+            if not path or not os.path.exists(path):
+                continue
+            found.append(path)
+            if on_failure_only and not failed:
+                continue
+            name = "Test Record" if page is self.__main_page else f"Test Record (page {index + 1})"
+            try:
+                allure.attach.file(path, name=name, attachment_type=_VIDEO_ATTACHMENT_TYPE)
+            except Exception as exc:  # noqa: BLE001  附件失败不应改变用例结果
+                logger.warning(f"录屏文件未能写入报告：{path}（{exc}）")
+        return found
+
+    def clear(self) -> None:
+        """清空引用，避免下一条用例重复 attach 上一条的视频"""
+        self.__videos = []
+

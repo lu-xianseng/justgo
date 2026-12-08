@@ -126,3 +126,277 @@ def test_pytest_configure_applies_parsed_env(monkeypatch, tmp_path):
 
     plugin.pytest_configure(FakeConfig())
     assert calls == ["prod"]
+
+
+# ---------------------------------------------------------------------------
+# pytest-xdist 并行支持：worker 隔离 / 结果合并 / 报告只在主进程生成
+# ---------------------------------------------------------------------------
+
+class _FakePytestConfig:
+    """pytest_configure 只用到 getoption('--env' / '--record' / '--report-single-mode')"""
+
+    def __init__(self, record="no", numprocesses=None):
+        self.option = type("Opt", (), {})()
+        self._opts = {"--env": None, "--record": record, "numprocesses": numprocesses}
+
+    def getoption(self, name, default=None):
+        return self._opts.get(name, default)
+
+
+def test_apply_worker_isolation_in_worker(monkeypatch, tmp_path):
+    """worker 把 allure 结果目录切到 gwN 子目录，tools 里的常量同步更新"""
+    from just_go._internal import plugin, tools
+
+    base = str(tmp_path / "report")
+    monkeypatch.setattr(plugin, "TMP_REPORT_PATH", base)
+    monkeypatch.setattr(tools, "TMP_REPORT_PATH", base)
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw1")
+
+    report_dir = plugin._apply_worker_isolation()
+
+    assert report_dir == os.path.join(base, "gw1")
+    assert plugin.TMP_REPORT_PATH == report_dir
+    assert tools.TMP_REPORT_PATH == report_dir
+
+
+def test_apply_worker_isolation_main_process_keeps_dir(monkeypatch, tmp_path):
+    from just_go._internal import plugin
+
+    base = str(tmp_path / "report")
+    monkeypatch.setattr(plugin, "TMP_REPORT_PATH", base)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+
+    assert plugin._apply_worker_isolation() == base
+
+
+def test_merge_worker_reports_worker_moves_back(monkeypatch, tmp_path):
+    """xdist 下 worker 退出时把自己的结果并回主目录，并删掉私有子目录"""
+    from just_go._internal import plugin
+
+    base = tmp_path / "report"
+    worker_dir = base / "gw1"
+    worker_dir.mkdir(parents=True)
+    (worker_dir / "a-result.json").write_text("{}", encoding="utf-8")
+    (worker_dir / "b-attachment.webm").write_text("x", encoding="utf-8")
+    (base / "environment.properties").write_text("a=1", encoding="utf-8")
+
+    monkeypatch.setattr(plugin, "TMP_REPORT_PATH", str(worker_dir))
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw1")
+    plugin._merge_worker_reports()
+
+    assert sorted(p.name for p in base.iterdir()) == [
+        "a-result.json",
+        "b-attachment.webm",
+        "environment.properties",
+    ]
+    assert not worker_dir.exists()
+
+
+def test_merge_worker_reports_main_process_noop(monkeypatch, tmp_path):
+    """串行/主进程没有私有子目录，合并不做任何事"""
+    from just_go._internal import plugin
+
+    base = tmp_path / "report"
+    base.mkdir()
+    (base / "a-result.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(plugin, "TMP_REPORT_PATH", str(base))
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+
+    plugin._merge_worker_reports()
+
+    assert (base / "a-result.json").exists()
+
+
+def test_merge_worker_reports_name_collision_kept(monkeypatch, tmp_path):
+    """两个 worker 的 UUID 撞名时保留两份，不静默覆盖"""
+    from just_go._internal import plugin
+
+    base = tmp_path / "report"
+    worker_dir = base / "gw2"
+    worker_dir.mkdir(parents=True)
+    (base / "dup-result.json").write_text("main", encoding="utf-8")
+    (worker_dir / "dup-result.json").write_text("worker", encoding="utf-8")
+
+    monkeypatch.setattr(plugin, "TMP_REPORT_PATH", str(worker_dir))
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw2")
+    plugin._merge_worker_reports()
+
+    assert sorted(p.name for p in base.iterdir()) == [
+        "dup-result.json",
+        "dup-result.json.gw2",
+    ]
+
+
+def test_merge_worker_reports_ignores_other_worker_dirs(monkeypatch, tmp_path):
+    """只搬自己 gwN 里的文件，别人的目录原样保留（别边跑边把同伴结果搬走）"""
+    from just_go._internal import plugin
+
+    base = tmp_path / "report"
+    other = base / "gw0"
+    other.mkdir(parents=True)
+    (other / "x-result.json").write_text("{}", encoding="utf-8")
+    mine = base / "gw1"
+    mine.mkdir()
+    (mine / "y-result.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(plugin, "TMP_REPORT_PATH", str(mine))
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw1")
+    plugin._merge_worker_reports()
+
+    assert (other / "x-result.json").exists()          # 同伴的目录没被动
+    assert (base / "y-result.json").exists()           # 自己的搬回主目录
+    assert not mine.exists()
+
+
+def test_generate_report_waits_for_other_workers(monkeypatch):
+    """还有别的 worker 没收尾时不生成报告（否则会产出残缺 HTML）"""
+    from just_go._internal import tools
+
+    calls = []
+    monkeypatch.setattr(tools.GenerateReport, "set_report_env", staticmethod(lambda: calls.append(1)))
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    monkeypatch.setattr(tools.GenerateReport, "_last_worker_alive", lambda self: False)
+    tools.GenerateReport().run()
+    assert calls == []
+
+
+def test_generate_report_runs_for_last_worker(monkeypatch):
+    """最后一个 worker（或串行）负责生成报告"""
+    from just_go._internal import tools
+
+    calls = []
+    monkeypatch.setattr(tools.GenerateReport, "set_report_env", staticmethod(lambda: calls.append(1)))
+    monkeypatch.setattr(tools.GenerateReport, "_build_cmd", lambda self: ["true"])
+    monkeypatch.setattr(tools, "ALLURE_PATH", "")  # 未装 allure：打印降级提示后返回
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw1")
+    monkeypatch.setattr(tools.GenerateReport, "_last_worker_alive", lambda self: True)
+    tools.GenerateReport().run()
+    assert calls == [1]
+
+
+# ---------------------------------------------------------------------------
+# 录屏模式：page 默认 / desktop 与并行的冲突策略
+# ---------------------------------------------------------------------------
+
+class TestRecordMode:
+    @staticmethod
+    def _prepare(monkeypatch, mode, policy="warn", parallel=False):
+        from just_go._internal import plugin
+
+        monkeypatch.setattr(plugin, "enable_record", True)
+        monkeypatch.setattr(plugin, "record_mode", "page")
+        monkeypatch.setattr(plugin.settings_config.record, "mode", mode, raising=False)
+        monkeypatch.setattr(
+            plugin.settings_config.record, "on_desktop_parallel", policy, raising=False
+        )
+        monkeypatch.setattr(plugin, "is_parallel", lambda: parallel)
+        return plugin
+
+    def test_default_page_mode(self, monkeypatch):
+        plugin = self._prepare(monkeypatch, "page")
+        plugin._resolve_record_mode()
+        assert plugin.record_mode == "page"
+        assert plugin.enable_record is True
+
+    def test_invalid_mode_raises(self, monkeypatch):
+        plugin = self._prepare(monkeypatch, "screen")
+        with pytest.raises(ConfigError, match="record.mode"):
+            plugin._resolve_record_mode()
+
+    def test_desktop_serial_is_allowed(self, monkeypatch):
+        plugin = self._prepare(monkeypatch, "desktop", parallel=False)
+        plugin._resolve_record_mode()
+        assert plugin.record_mode == "desktop"
+        assert plugin.enable_record is True
+
+    def test_desktop_parallel_warn_keeps_recording(self, monkeypatch):
+        plugin = self._prepare(monkeypatch, "desktop", "warn", parallel=True)
+        plugin._resolve_record_mode()
+        assert plugin.desktop_record_on_parallel == "warn"
+        assert plugin.enable_record is True
+
+    def test_desktop_parallel_off_disables_recording(self, monkeypatch):
+        plugin = self._prepare(monkeypatch, "desktop", "off", parallel=True)
+        plugin._resolve_record_mode()
+        assert plugin.enable_record is False
+
+    def test_desktop_parallel_error_marks_pending_error(self, monkeypatch):
+        """error 策略不在 configure 里抛（xdist 会包成 INTERNALERROR），留到收集阶段"""
+        plugin = self._prepare(monkeypatch, "desktop", "error", parallel=True)
+        monkeypatch.setattr(plugin, "_desktop_parallel_error", "")
+        plugin._resolve_record_mode()
+        assert "desktop" in plugin._desktop_parallel_error
+        assert plugin.enable_record is True
+
+
+def test_record_disabled_skips_mode_resolution(monkeypatch):
+    from just_go._internal import plugin
+
+    monkeypatch.setattr(plugin, "enable_record", False)
+    monkeypatch.setattr(plugin.settings_config.record, "mode", "not-a-mode", raising=False)
+    plugin._resolve_record_mode()  # 不录屏时不校验，避免无关配置挡住整套用例
+
+
+# ---------------------------------------------------------------------------
+# CLI：并行参数解析
+# ---------------------------------------------------------------------------
+
+class TestCliParallel:
+    def test_extract_short_flag(self):
+        from just_go import cli
+
+        workers, dist, rest = cli._extract_parallel(["-n", "4", "--tag", "L1"])
+        assert (workers, dist, rest) == ("4", None, ["--tag", "L1"])
+
+    def test_extract_attached_and_long_forms(self):
+        from just_go import cli
+
+        assert cli._extract_parallel(["-n4"])[:2] == ("4", None)
+        assert cli._extract_parallel(["--numprocesses=3"])[:2] == ("3", None)
+        assert cli._extract_parallel(["--parallel", "2"])[:2] == ("2", None)
+
+    def test_extract_dist_kept_in_rest(self):
+        from just_go import cli
+
+        workers, dist, rest = cli._extract_parallel(["-n", "2", "--dist", "loadfile"])
+        assert workers == "2"
+        assert dist == "loadfile"
+        assert rest == ["--dist", "loadfile"]
+
+    def test_extract_missing_value_raises(self):
+        from just_go import cli
+
+        with pytest.raises(SystemExit):
+            cli._extract_parallel(["-n"])
+
+    def test_no_parallel_args(self):
+        from just_go import cli
+
+        assert cli._extract_parallel(["--tag", "L1"]) == (None, None, ["--tag", "L1"])
+
+
+# ---------------------------------------------------------------------------
+# 并行报告生成：多进程到齐后才生成唯一一份
+# ---------------------------------------------------------------------------
+
+class TestParallelReportGate:
+    """并行时只由主进程生成报告：xdist 保证 worker 先退出、主进程最后收尾"""
+
+    def test_worker_never_generates(self, monkeypatch):
+        from just_go._internal import tools
+
+        calls = []
+        monkeypatch.setattr(tools.GenerateReport, "set_report_env", staticmethod(lambda: calls.append(1)))
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+        tools.GenerateReport().run()
+        assert calls == []
+
+    def test_main_process_generates(self, monkeypatch):
+        from just_go._internal import tools
+
+        calls = []
+        monkeypatch.setattr(tools.GenerateReport, "set_report_env", staticmethod(lambda: calls.append(1)))
+        monkeypatch.setattr(tools, "ALLURE_PATH", "")   # 未装 allure：降级提示后返回
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+        tools.GenerateReport().run()
+        assert calls == [1]

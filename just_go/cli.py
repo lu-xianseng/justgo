@@ -120,6 +120,59 @@ def cmd_remove(args) -> int:
     return 0
 
 
+def _extract_parallel(argv: list) -> tuple:
+    """从 run 参数里取出并行选项，返回 (worker 数, 分配方式, 剩余参数)。
+
+    支持 `-n 4` / `-n4` / `--numprocesses=4` / `--parallel 4`；
+    与 pytest 原生写法一致，最终仍会透传给 pytest（由 xdist 执行）。
+    """
+    workers = None
+    dist = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-n", "--numprocesses", "--parallel"):
+            if i + 1 >= len(argv):
+                raise SystemExit(f"错误：{arg} 缺少并行数")
+            workers = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--numprocesses=") or arg.startswith("--parallel="):
+            workers = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg.startswith("-n") and arg[2:].isdigit():
+            workers = arg[2:]
+            i += 1
+            continue
+        if arg == "--dist":
+            if i + 1 >= len(argv):
+                raise SystemExit("错误：--dist 缺少取值（load / loadfile）")
+            dist = argv[i + 1]
+            rest += [arg, argv[i + 1]]
+            i += 2
+            continue
+        if arg.startswith("--dist="):
+            dist = arg.split("=", 1)[1]
+        rest.append(arg)
+        i += 1
+    return workers, dist, rest
+
+
+def _warn_if_xdist_missing(env: dict) -> None:
+    """并行执行依赖 pytest-xdist：进程里没装时立刻给出安装提示，而不是等 pytest 报 unknown option"""
+    try:
+        import xdist  # noqa: F401
+    except ImportError:
+        print(
+            "未安装 pytest-xdist，无法并行执行。安装后重试：\n"
+            "    just-go shell <项目名>   # 进入项目虚拟环境\n"
+            "    pipenv install pytest-xdist"
+        )
+        raise SystemExit(2)
+
+
 def cmd_run(args) -> int:
     # 1. 解析目标：已注册名称优先，否则视为路径
     registry = load_registry()
@@ -131,7 +184,27 @@ def cmd_run(args) -> int:
         project_name = os.path.basename(os.path.abspath(args.target))
     project_root = normalize_path(project_root)
 
-    # 2. 环境：优先使用被测项目的独立 pipenv 虚拟环境（每项目一套依赖，
+    # 2. 并行参数：命令行 --parallel/-n 优先（argparse 已解析），其次 config.ini [run] parallel；
+    #    透传参数里的 -n/xdist 写法同样识别（两种写法都能用）
+    pytest_args = list(args.pytest_args)
+    cli_workers, cli_dist, pytest_args = _extract_parallel(pytest_args)
+    if cli_workers is None and args.parallel is not None:
+        cli_workers = args.parallel
+    workers = cli_workers if cli_workers is not None else config.run.parallel
+    dist = cli_dist or (config.run.parallel_dist or "load")
+    parallel_args = []
+    try:
+        worker_count = int(workers or 0)
+    except (TypeError, ValueError):
+        raise SystemExit(f"错误：并行数必须是整数，当前值：{workers!r}")
+    if worker_count and worker_count != 1:
+        if worker_count < 0:
+            raise SystemExit("错误：并行数不能为负数（0 表示不并行）")
+        parallel_args = ["-n", str(worker_count), "--dist", str(dist)]
+        # 只有显式要求并行时才检查 xdist，避免普通运行被无谓拦下
+        _warn_if_xdist_missing(os.environ.copy())
+
+    # 3. 环境：优先使用被测项目的独立 pipenv 虚拟环境（每项目一套依赖，
     #    由项目 Pipfile 决定）；无 venv 时用当前 Python 环境直接执行
     env = os.environ.copy()
     env["JUSTGO_PROJECT_ROOT"] = project_root
@@ -139,6 +212,8 @@ def cmd_run(args) -> int:
     if args.output:
         env["JUSTGO_OUTPUT_ROOT"] = os.path.abspath(os.path.expanduser(args.output))
         print(f"运行产物输出目录：{env['JUSTGO_OUTPUT_ROOT']}")
+    if worker_count and worker_count != 1:
+        print(f"并行执行：{worker_count} 个 worker（分配方式 {dist}）")
     venv = _project_venv_path(project_root)
     if venv and not os.environ.get("JUSTGO_SKIP_PROJECT_VENV"):
         env["PIPENV_IGNORE_VIRTUALENVS"] = "1"
@@ -152,7 +227,7 @@ def cmd_run(args) -> int:
             "just_go._internal.plugin",
             "-p",
             "no:playwright",
-        ] + args.pytest_args
+        ] + parallel_args + pytest_args
         print(f"使用项目虚拟环境：{os.path.basename(venv)}")
     else:
         cmd = [
@@ -163,7 +238,7 @@ def cmd_run(args) -> int:
             "just_go._internal.plugin",
             "-p",
             "no:playwright",
-        ] + args.pytest_args
+        ] + parallel_args + pytest_args
 
     print(f"执行测试项目：{project_root}")
     result = subprocess.run(cmd, cwd=project_root, env=env)
@@ -220,13 +295,22 @@ def cmd_shell(args) -> int:
 # ---------------------------------------------------------------------------
 
 def _install_playwright() -> int:
-    """安装 Playwright 浏览器（Chromium）"""
+    """安装 Playwright 浏览器（Chromium）与录制用的 ffmpeg 二进制"""
     print("==> 安装 Playwright 浏览器（Chromium）")
     cmd = [sys.executable, "-m", "playwright", "install", "chromium"]
     print(f"    {' '.join(cmd)}")
     rc = subprocess.call(cmd)
     if rc != 0:
         print(f"    [失败] Chromium 安装未完成（退出码 {rc}），可稍后重试本命令")
+        return rc
+    # page 模式录屏由 Playwright 自己编码，用它的专用 ffmpeg（不是系统 ffmpeg）
+    print("==> 安装 Playwright 录屏编码器（ffmpeg）")
+    record_cmd = [sys.executable, "-m", "playwright", "install", "ffmpeg"]
+    print(f"    {' '.join(record_cmd)}")
+    rc = subprocess.call(record_cmd)
+    if rc != 0:
+        # 浏览器能用，只是 page 模式录屏不可用；桌面模式用的是系统 ffmpeg，不受影响
+        print(f"    [失败] 录屏编码器安装未完成（退出码 {rc}），page 模式录屏将不可用")
         return rc
     print(
         "    已安装到 "
@@ -680,6 +764,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         metavar="目录",
         help="运行产物（logs/reports/cache）输出根目录，默认输出到测试项目根下；指定时按 输出根/项目名 分子目录",
+    )
+    p_run.add_argument(
+        "-n",
+        "--parallel",
+        dest="parallel",
+        type=int,
+        default=None,
+        metavar="N",
+        help="并行 worker 数（pytest-xdist），不传时用 config.run.parallel；0 表示不并行",
     )
     p_run.add_argument(
         "pytest_args",

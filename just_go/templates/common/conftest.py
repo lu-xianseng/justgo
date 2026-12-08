@@ -37,6 +37,14 @@ setup_env({
 #   [log]
 #   console_level = INFO
 # 用 `just-go config` 或 `just-go config image` 可查看全部配置项及其阶段。
+#
+# 并行执行（pytest-xdist）：
+#   just-go run <项目> -n 4           # 临时指定 worker 数（也可传 pytest 原生 -n）
+#   或 config.ini 里写 [run] parallel = 4
+#   框架已自动隔离各 worker 的 allure 结果目录 / 日志文件 / 录屏输出，
+#   主进程统一合并并生成一份报告，项目侧不需要额外处理。
+#   录屏默认 page 模式（Playwright 按页面录制），并行安全；若改用 desktop 桌面录制，
+#   并行时会按 config.ini [record] on_desktop_parallel 告警 / 关闭 / 报错。
 
 pytest_plugins = ["just_go._internal.plugin"]
 

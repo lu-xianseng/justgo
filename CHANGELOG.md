@@ -3,6 +3,48 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 版本号递增规则：修复 `x.y.patch+1`，新功能 `x.minor+1`，不兼容变更 `major+1`。
 
+## [0.4.0] - 2026-12-08
+
+### 新增
+- **pytest-xdist 并行执行支持**（框架原生，项目侧无需隔离代码）：
+  - `just-go run <项目> -n 4`（也支持 `--parallel`、透传 pytest 原生 `-n` / `--numprocesses=4` / `--dist loadfile`）；
+    不传时读 `config.ini [run] parallel`，`parallel_dist` 指定 `load`（默认）/ `loadfile`；
+  - **allure 结果按 worker 隔离**：每个 worker 写 `cache/report/gwN/`，退出时并回主目录，
+    报告只由主进程生成**一份**（实测 xdist 下 worker 全部先退出、主进程最后收尾，
+    此刻结果已齐全）。此前每个进程各生成一份：实测 `-n 2` 出 3 份、`-n 3` 出 6 份，
+    且后启动的 worker 会 `rmtree` 掉先跑完的结果；
+  - **日志文件名带 worker 标识**（`<时间>-gw0.log`）：此前各 worker 在同一秒启动会写同一个文件，
+    内容互相穿插；
+  - **页面录制按 worker 隔离**输出目录；worker 不再重复加载 tag 数据。
+  - 并行数只配 `parallel`、没装 `pytest-xdist` 时，CLI 直接给出安装提示（而不是 pytest 报 unknown option）。
+- **录屏支持两种方式，默认改用 Playwright 页面录制**（`config.record.mode = page`）：
+  - `page`（默认）：在 `new_context()` 上开 `record_video_dir`，由浏览器自己抓页面。
+    **每个标签页 / 每个弹窗各录一段**（`target=_blank`、`window.open`、`context.new_page()` 都覆盖），
+    失败用例下的多段视频以 `Test Record` / `Test Record (page 2)` 等名字挂进报告；
+    不依赖系统 ffmpeg，并行安全；不含浏览器边框与系统级弹窗。
+  - `desktop`：沿用原 ffmpeg 抓整屏（能看到桌面级操作），但只能在单进程下用。
+  - 新增配置：`record.mode`、`record.video_size`（page 模式分辨率，默认 `1280x720`，留空按窗口实际）,
+    `record.attach_on`（`failure` 默认 / `always`）、`record.on_desktop_parallel`
+    （desktop 模式遇并行时 `warn` / `off` 自动关闭 / `error` 跳过录屏并说明原因）。
+  - `just-go install playwright` 顺带安装 Playwright 的 ffmpeg 编码器（page 模式录屏依赖它）。
+
+### 修复
+- **页面录制取文件时序**：`video.path()` 必须在 `context.close()` 之后、`driver.stop()` 之前取，
+  否则报 `Event loop is closed! Is Playwright already stopped?`，视频文件既不进报告也删不掉。
+- **desktop 录制附件移到 fixture 收尾**：同步/异步 API 取文件方式不同，统一在 `finally` 里
+  `stop()` 之后 attach，避免异步模式下拿不到文件。
+- **`SectionWrapper` 支持 `del`**：`del config.record.mode` 会回落到 `config.ini` 的值
+  （此前删除赋值过的项会抛 `AttributeError`）。
+
+### 测试
+- 新增 25 项：`PageRecorder` 参数解析/页面跟踪/附件时机/异步 resolver/未落盘视频容错、
+  worker 报告目录隔离与合并（含 UUID 撞名保留两份）、worker 不生成报告而主进程生成、
+  录屏模式解析（page 默认 / desktop 串行 / 并行三种策略）、CLI 并行参数解析
+  （`-n 4` / `-n4` / `--numprocesses=3` / `--dist`）。
+- 端到端验证：`-n 2`/`-n 3`/`-n 4` 连续多轮均为 1 份报告、结果完整、无 `gwN` 残留；
+  `-n 4` 整轮 21~30 秒（相比最初的 140 秒，去掉了跨进程排队等待）；
+  多标签页用例产出 2 个视频附件；失败用例视频归属正确；异步用例可录。
+
 ## [0.3.8] - 2026-12-07
 
 ### 修复
