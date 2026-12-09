@@ -1,7 +1,26 @@
 # 参考手册
 
-配置项、命令行参数、目录结构、环境要求与常见问题。面向用法与排错，快速上手先看
-[README](../README.md)。
+面向「已经能跑起来，想查清楚某个细节」的读者：命令与参数、配置项全表、目录结构、
+并行与录屏的边界、常见问题排错。第一次上手请看 [README](../README.md)，
+版本变化见 [CHANGELOG](../CHANGELOG.md)。
+
+> 本文所有配置项名、命令参数与方法名都与当前实现一致；`CONFIG_SPEC` 与
+> `just_go/configs/config.ini` 由单元测试保证一一对应，新增项漏登记会直接失败。
+
+---
+
+## 目录
+
+- [命令一览](#命令一览)
+- [并行执行](#并行执行pytest-xdist)
+- [录屏](#录屏)
+- [配置系统](#配置系统)
+- [配置项全表](#配置项全表)
+- [环境变量与 conftest](#环境变量与-conftest)
+- [生成的目录结构](#生成的目录结构)
+- [内置断言清单](#内置断言清单)
+- [环境要求与依赖分工](#环境要求与依赖分工)
+- [常见问题](#常见问题)
 
 ---
 
@@ -9,39 +28,61 @@
 
 | 命令 | 作用 |
 | --- | --- |
-| `just-go install [playwright\|allure\|ffmpeg\|all]` | 安装 / 检查运行工具（默认 all） |
-| `just-go init <目录[类型]>` | 初始化测试项目骨架，类型 `gui` / `api` / `all`（默认 gui），如 `just-go init "demo[all]"` |
-| `just-go add <名称> <路径>` | 注册测试项目 |
-| `just-go list` | 列出已注册项目（含路径有效性标记） |
-| `just-go remove <名称>` | 取消注册 |
-| `just-go run <名称\|路径> [pytest参数]` | 执行测试项目，其余参数透传 pytest |
-| `just-go shell <名称\|路径>` | 进入被测项目的 pipenv 虚拟环境（无则自动创建） |
-| `just-go version` / `just-go --version` | 显示框架版本号 |
-| `just-go config [节]` | 查看全部配置项：类型、阶段（startup/runtime）、当前值、说明 |
+| `just-go install [playwright\|allure\|ffmpeg\|all]` | 安装系统级工具（默认 `all`，依次装 playwright / allure / ffmpeg） |
+| `just-go init <目录[类型]>` | 新建测试项目骨架，类型 `gui` / `api` / `all`（默认 `gui`），如 `just-go init "demo[all]"` |
+| `just-go add <名称> <路径>` | 注册测试项目（目录须已存在） |
+| `just-go list` | 列出已注册项目，路径失效会标 `!!` |
+| `just-go remove <名称>` | 取消注册（不删目录） |
+| `just-go run <名称\|路径> [pytest参数]` | 执行测试项目，其余参数原样透传 pytest |
+| `just-go shell <名称\|路径>` | 进入项目虚拟环境；无虚拟环境时自动创建并安装依赖 |
+| `just-go version` / `just-go --version` | 显示版本号 |
+| `just-go config [节]` | 查看配置项：类型、阶段、当前值、说明；项目自定义项标 `custom` |
+
+注册表存在 `~/.just-go/projects.json`，写入采用「临时文件 + 原子替换」，写一半崩溃不会留下坏 JSON。
+
+### `just-go install`
+
+| 组件 | 做什么 | 装到哪 |
+| --- | --- | --- |
+| `playwright` | `playwright install chromium` + `playwright install ffmpeg`（后者是 page 模式录屏的编码器，失败只影响录屏，不影响浏览器） | Playwright 默认位置（`%LOCALAPPDATA%\ms-playwright` 或 `~/.cache/ms-playwright`） |
+| `allure` | 下载指定版本（默认 `2.30.0`）；缺 Java 时尝试自动安装（Windows 用 winget 装 Temurin JDK，Linux 用 apt 装 OpenJDK 17） | `~/.just-go/allure/<版本>/` |
+| `ffmpeg` | 从 PyPI 的 `imageio-ffmpeg` wheel 里取出二进制；已有系统 ffmpeg 时直接复用 | `~/.just-go/ffmpeg/` |
+
+`just-go install allure 2.29.0` 可指定 allure 版本；`ffmpeg` 同理可指定 `imageio-ffmpeg` 版本。
+三种工具都装到用户目录，与项目虚拟环境解耦，换项目不用重装。
 
 ### `just-go run`
 
 | 参数 | 说明 |
 | --- | --- |
-| `--output <目录>` | 产物输出根目录，按 `输出根/项目名` 分子目录；默认输出在项目根 |
-| `--env <名称>` | 运行环境（dev/test/prod），配合 `setup_env()` 切换被测地址 |
+| `--output <目录>` | 产物输出根，按 `输出根/项目名` 分子目录；默认在项目根下 |
+| `-n <N>` / `--parallel <N>` | 并行 worker 数，`0` = 不并行；不传时用 `config.run.parallel` |
+| `--dist <load\|loadfile>` | 并行分配方式；不传时用 `config.run.parallel_dist` |
+| `--env <名称>` | 运行环境，配合 `setup_env()` 切换被测地址 |
 | `--tag <表达式>` | 按 tag 表达式筛选，支持 `and` / `or` / 括号 |
-| `--record=yes\|no` | 录屏开关（也可写在项目 `pytest.ini`）；都不传时用 `config.record.enabled` |
-| `--record-attach=failure\|always` | 录屏附件时机：`failure` 仅非通过用例（默认），`always` 全部；不传时用 `config.record.attach_on` |
+| `--record=yes\|no` | 录屏开关；不传时用 `config.record.enabled` |
+| `--record-attach=failure\|always` | 录屏附件时机；不传时用 `config.record.attach_on` |
 | `--report-single-mode=yes\|no` | `yes` 单文件 HTML（默认）/ `no` 目录模式；不传时用 `config.report.single_mode` |
 | `--reruns=<n>` / `--reruns-delay=<s>` | 失败重试次数与间隔 |
-| `-n <N>` / `--parallel <N>` | 并行执行（pytest-xdist）的 worker 数，`0` 表示不并行；不传时用 `config.run.parallel` |
-| `--dist <load\|loadfile>` | 并行分配方式：按用例 / 按文件（也可用 `config.run.parallel_dist`） |
 | `--collect-only` | 只收集不执行 |
 
-`run` 会用被测项目的独立 pipenv 虚拟环境执行（项目根有 `Pipfile` 且环境已创建时），
-否则回退到当前 Python 环境。设置 `JUSTGO_SKIP_PROJECT_VENV=1` 可强制用当前环境。
+`-n` 与 `--parallel` 等价，`-n4`（无空格）也支持。`--parallel` 是 `run` 自己的选项，
+`-n` / `--numprocesses` / `--dist` 也可直接写在透传参数里，两种写法都能用。
 
-### 并行执行（pytest-xdist）
+执行环境解析顺序：项目根有 `Pipfile` 且 `pipenv --venv` 可用 → 用项目独立虚拟环境
+（`pipenv run python -m pytest`）；否则用当前解释器。设 `JUSTGO_SKIP_PROJECT_VENV=1` 强制用当前环境。
+
+显式要求并行但项目没装 `pytest-xdist` 时，CLI 会直接提示安装命令，而不是让 pytest 报
+`unrecognized arguments: -n`。
+
+---
+
+## 并行执行（pytest-xdist）
 
 ```bash
-just-go run myproj -n 4                     # 临时 4 个 worker
-just-go run myproj --record=yes -n 4        # 并行 + 录屏
+just-go run myproj -n 4                    # 4 个 worker
+just-go run myproj --record=yes -n 4       # 并行 + 录屏
+just-go run myproj -n 4 --dist loadfile    # 按文件分配
 ```
 
 或写进项目 `config.ini`（命令行优先）：
@@ -52,176 +93,164 @@ parallel = 4
 parallel_dist = load
 ```
 
-框架已自动处理并行下的三处共享资源，项目侧不需要写任何隔离代码：
+### 框架做了什么
+
+并行时同一份产物目录会被多个进程同时读写，框架已按 worker 隔离，项目侧不需要写任何代码：
 
 | 资源 | 处理方式 |
 | --- | --- |
-| allure 原始结果 | 每个 worker 写自己的 `cache/report/gwN/`，退出时并回主目录；只由最后收尾的 worker 生成**一份**报告 |
-| 日志文件 | 文件名带 worker 标识（`<时间>-gw0.log`），不会互相覆盖 |
+| allure 原始结果 | 每个 worker 写 `cache/report/gwN/`；worker 退出时把文件并回 `cache/report/`，**报告只由主进程生成一份**（xdist 下 worker 全部先退出、主进程最后收尾，此时结果已齐全） |
+| 日志文件 | 文件名带 worker 标识：`<时间>-gw0.log`，串行时为 `<时间>.log` |
 | 页面录制 | 每个 worker 输出到 `cache/temp/video/gwN/`，互不干扰 |
+| tag 数据加载 | 只在主进程加载一次，worker 不重复加载 |
 
-派发顺序依赖 `load`（按用例）时，同一文件里的用例可能分到不同 worker；需要
-「同文件同 worker」时用 `--dist loadfile`。
+> 为什么不是「谁最后收尾谁生成报告」：各 worker 退出时刻只差几毫秒，跨进程判定要么拖到超时、
+> 要么产出两份（一份残缺、一份完整）。实测 4 worker 时主进程最后收尾是稳定行为。
 
-**录屏与并行**：默认的 `page` 模式（Playwright 按页面录制）并行安全——每个标签页、
-每个弹窗各录一段，报告里表现为该用例下的多个视频附件。
-`desktop` 模式（ffmpeg 录整个桌面）是全局资源，并行会互相覆盖，按
-`config.record.on_desktop_parallel` 处理：`warn` 照常告警、`off` 自动关闭录屏、
-`error` 关闭录屏并打出原因。
+### 分配方式怎么选
 
-### `just-go install`
-
-| 组件 | 安装内容 | 失败时的处理 |
+| `--dist` | 含义 | 适用 |
 | --- | --- | --- |
-| `playwright` | Chromium | 打印退出码，可稍后重试 |
-| `allure` | allure 2.30.0 到 `~/.just-go/allure/<版本>/` | 缺 Java 时 Windows 用 winget 装 Temurin JDK、Linux 用 apt 装 OpenJDK 17；装不了给出手动指引 |
-| `ffmpeg` | 从 PyPI 的 imageio-ffmpeg wheel 取出二进制到 `~/.just-go/ffmpeg/` | 打印手动下载地址与目标路径 |
+| `load`（默认） | 按用例分发，谁闲谁领下一条 | 用例耗时差异大，追求整体最快 |
+| `loadfile` | 同一文件的用例分给同一 worker | 用例之间有共享前置（同文件共用一个登录/初始化） |
 
-`just-go install allure 2.29.0` 可指定 allure 版本；`ffmpeg` 同理可指定 imageio-ffmpeg 版本。
+`load` 会把同一文件里的用例拆到不同 worker；如果它们依赖同一个 session 级 fixture，改用 `loadfile`。
+
+### 与录屏的关系
+
+- `page` 模式（默认）：并行安全，每个 worker 各录各的，报告里按用例挂多段视频。
+- `desktop` 模式：抓整屏 + 单进程，并行会互相覆盖，按 `config.record.on_desktop_parallel` 处理。
+
+### 项目侧仍需自己处理的情况
+
+框架只管产物与录屏，**业务层面的共享资源**要项目自己隔离，最常见的是登录态：
+
+```python
+# conftest.py（模块级执行，任何 fixture 之前生效）
+import os
+from just_go.config import config
+
+_worker = os.environ.get("PYTEST_XDIST_WORKER")
+if _worker:
+    config.run.storage_state = f"cache/state/state-{_worker}.json"
+```
+
+多个 worker 共用一份 `storage_state` 时，任一方刷新 token 都会让其他人手上那份失效；
+让每个 worker 各自登录一次（各拿一份独立会话）最稳。同理，项目里自建的临时文件、
+固定命名的下载目录也要按 worker 加后缀。
 
 ---
 
-## 配置项
+## 录屏
 
-所有可调项统一在 `config.ini`，分为两类**阶段**（`just-go config` 可查看全部项及阶段）：
+### 两种模式
 
-| 阶段 | 在哪里改 | 何时生效 |
+| `config.record.mode` | 录制方式 | 内容范围 | 并行 | 依赖 |
+| --- | --- | --- | --- | --- |
+| `page`（默认） | Playwright 在 `new_context` 上开 `record_video_dir` | 页面内容 | ✅ 安全 | Playwright 自带 ffmpeg 编码器 |
+| `desktop` | ffmpeg 抓整个桌面 | 整屏（含浏览器边框、系统弹窗） | ❌ 仅单进程 | `just-go install ffmpeg` |
+
+`page` 模式下**每个标签页 / 每个弹窗各录一段**：`target=_blank` 链接、`window.open`、
+`context.new_page()` 都覆盖。多段视频在报告里分别命名为 `Test Record`、`Test Record (page 2)`…
+
+### 相关配置
+
+| 配置项 | 默认 | 说明 |
 | --- | --- | --- |
-| **运行前（startup）** | `<项目根>/config.ini` | 导入框架时固定，改完**重启进程**才生效 |
-| **运行时（runtime）** | `config.ini` 或 `conftest.py` / 用例里赋值 | 每次调用现读，**下一次调用立即生效** |
+| `record.enabled` | `false` | 开关；`pytest.ini` 的 `--record=yes` 优先（模板默认开启） |
+| `record.mode` | `page` | `page` / `desktop` |
+| `record.video_size` | `1280x720` | 仅 page 模式：录制分辨率，留空按窗口实际大小 |
+| `record.framerate` | `10` | 仅 desktop 模式：抓屏帧率 |
+| `record.out_type` | `mp4` | 仅 desktop 模式：输出格式 `mp4` / `webm` |
+| `record.attach_on` | `failure` | 附件时机，见下 |
+| `record.on_desktop_parallel` | `warn` | desktop + 并行时的策略，见下 |
 
-运行前项在 conftest 里赋值不会生效（常量已算完），插件会在会话开始时打警告提示；
-运行时项下一节列举。`config.run.*` 虽为运行时项，但只在**用例启动浏览器/录屏时**读取，
-已打开的浏览器不会中途重建——等价于「下一个用例起生效」。
+### 附件时机：`failure` 到底是什么
 
-### 项目级 `config.ini`（`<项目根>/config.ini`，可选）
+`failure` 指**非通过就附加**，而不是只看断言失败：
 
-`just-go init` **不会**生成这个文件——绝大多数项目用不上它。需要改时再自建，
-只写要改的项，没写的沿用框架默认：
+| 用例结果 | `failure`（默认） | `always` |
+| --- | --- | --- |
+| 通过 | 不附加（文件仍会删除，不占磁盘） | 附加 |
+| 断言失败（call） | 附加 | 附加 |
+| setup 报错（fixture / 登录失败） | 附加（用例拿到过 page 才有录制） | 附加 |
+| teardown 报错 | 附加 | 附加 |
 
-```ini
-[framework]
-;机器相关的绝对路径（默认用 Playwright 自带浏览器 / 自动查找 allure、ffmpeg）
-;browser_path =
-;allure_path =
-;ffmpeg_path =
-;产物目录名（默认 logs / reports / cache）
-;log_path = logs
-;report_path = reports
-;cache_path = cache
+命令行覆盖：`just-go run demo --record-attach=always`。
 
-[log]
-;控制台/文件日志级别、轮转（运行前项，重启生效）
-;console_level = INFO
+> 为什么需要汇总三个阶段：pytest 的 teardown 报告里 `passed` 只代表「teardown 这段没抛异常」，
+> 用例本身失败时它依然是 `True`，只看它会漏掉所有断言失败的用例。
 
-[image]
-;屏幕找图与整图相似度的默认参数（运行时项）
-;threshold = 0.50
-;similarity = 1.0
+### desktop 模式遇到并行
 
-[api]
-;页面级接口客户端默认超时/重试（运行时项）
-;timeout = 60
-```
+| `record.on_desktop_parallel` | 行为 |
+| --- | --- |
+| `warn`（默认） | 照常录，日志告警「多个 worker 会同时抓同一块屏」 |
+| `off` | 自动关闭录屏，日志说明原因 |
+| `error` | 关闭录屏并打出原因与三条改法，**用例继续执行**（不会让整轮以崩溃收场） |
 
-**为什么这些项不能写在 conftest.py 里**：`log_path` / `report_path` / `cache_path` /
-`allure_path` / `ffmpeg_path` / `log.*` / `record.enabled` / `report.single_mode` 属于运行前项，
-在 `just_go._internal.settings` **导入时**就被拼成模块级常量（`LOG_PATH`、`REPORT_PATH`、
-`ALLURE_PATH` 等）或决定 sink 状态，而项目 `conftest.py` 顶部导入框架时这些常量已经算完；
-之后在 conftest 里赋值 `config.framework.report_path = ...` 只改缓存，常量不会重算。
+> `error` 不是「中止整套用例」。在 `pytest_configure` 里直接抛异常会被 xdist 包成
+> `INTERNALERROR: KeyError: <WorkerController>`，用户看不到真正原因；在 worker 里
+> `pytest.exit` 又会让 worker 崩溃（`worker 'gw0' crashed`）。所以框架记录下这条错误，
+> 在收集完成时关闭录屏、用 `logger.error` 打出完整原因，然后照常跑用例。
 
-`config.ini` 里的路径都是**机器相关**的，团队里各不相同，因此这个文件适合不提交：
-自建后可加进 `.gitignore`，每台机器放一份自己的。
+---
 
-### 框架默认（`just_go/configs/config.ini`，装包后不用改）
+## 配置系统
 
-配置项清单在代码里是 `just_go._internal.settings.CONFIG_SPEC`（每项含类型、缺省值、
-阶段、说明），`CONFIG_SPEC` 与 `config.ini` 由测试保证一一对应。
+### 两个阶段
 
-| 节 | 配置项 | 阶段 | 说明 |
+| 阶段 | 含义 | 在哪里改 | 何时生效 |
 | --- | --- | --- | --- |
-| `framework` | `browser_path` | startup | 浏览器可执行文件路径（默认 Playwright 自带） |
-| | `allure_path` | startup | allure 路径；留空自动查找 PATH → `~/.just-go/allure/*/bin` |
-| | `ffmpeg_path` | startup | ffmpeg 路径；留空自动查找 PATH → `~/.just-go/ffmpeg` |
-| | `log_path` / `report_path` / `cache_path` | startup | 产物目录名（默认 `logs` / `reports` / `cache`） |
-| | `allure_install_version` | startup | `just-go install allure` 的缺省版本 |
-| | `report_name` / `report_language` | runtime | 报告标题（缺省=被测项目名）/ 语言（缺省 `zh`） |
-| `run` | `slow_time` | runtime | 操作慢速等待毫秒数（默认 500） |
-| | `show_browser` | runtime | `True` 显示窗口 / `False` 无头 |
-| | `browser_type` | runtime | `chromium` / `firefox` / `webkit` |
-| | `storage_state` | runtime | 登录态文件路径，留空不启用 |
-| | `window_size` | runtime | 固定浏览器窗口 `宽x高`（如 `1920x1080`）；留空=最大化窗口 |
-| | `viewport` | runtime | 固定页面视口 `宽x高`；留空=视口跟随窗口 |
-| | `parallel` | startup | 并行 worker 数，`0` = 不并行（`-n` 优先） |
-| | `parallel_dist` | startup | 用例分配方式：`load`（按用例）/ `loadfile`（按文件） |
-| `log` | `format` / `console_level` / `file_level` / `rotation` / `retention` | startup | 日志格式、级别、轮转（sink 在导入时建好） |
-| | `max_value_len` | runtime | 写进日志的单个值最大长度，超出截断 |
-| `image` | `similarity` / `retries` / `retry_interval` | runtime | `find_image` 默认相似度门槛、重试次数与间隔 |
-| | `timeout` / `interval` | runtime | `wait_image` 默认最长等待与轮询间隔 |
-| | `assert_timeout` | runtime | `assert_image` 默认等待秒数 |
-| | `grayscale` / `method` | runtime | 是否转灰度 / 匹配算法 |
-| | `background` / `canvas` / `padding` / `fraction` | runtime | 整图比对的轮廓阈值、归一化画布与留白、SSIM 最差区域比例 |
-| | `threshold` | runtime | 整图相似度断言门槛（SSIM worst） |
-| `api` | `timeout` / `retry_times` | runtime | 页面级接口客户端默认超时（秒）/ 重试次数 |
-| `http` | `timeout` / `retry_times` / `retry_delay` | runtime | 独立 HTTP 封装默认超时、重试次数与间隔（秒） |
-| `web` | `wait_text_timeout` | runtime | `wait_for_text` 默认等待毫秒数 |
-| `record` | `enabled` | startup | 是否录屏（`pytest.ini` 的 `--record` 优先） |
-| | `mode` | runtime | `page` Playwright 按页面录制（默认，并行安全）/ `desktop` ffmpeg 录桌面 |
-| | `on_desktop_parallel` | runtime | desktop 模式遇并行：`warn` / `off`（自动关闭）/ `error`（跳过录屏并报错） |
-| | `framerate` / `out_type` | runtime | desktop 模式的抓屏帧率 / 输出格式（`mp4` / `webm`） |
-| | `video_size` | runtime | page 模式录制分辨率（`1280x720`），留空按窗口实际大小 |
-| | `attach_on` | runtime | 录屏附件写入报告时机：`failure`（默认，非通过才附加）/ `always`（全部） |
-| `report` | `single_mode` | startup | 单文件报告模式（`--report-single-mode` 优先） |
+| **startup** | 导入时被算成模块级常量或决定进程级状态 | 必须写 `<项目根>/config.ini` | 改完**重启进程** |
+| **runtime** | 每次使用现读 `config.<节>.<项>` | `config.ini` 或 `conftest.py` / 用例赋值 | **下一次调用** |
 
-改 `config.ini` 后需重启进程才生效；运行时项也可以在 `conftest.py` 里直接赋值：
+典型 startup 项：产物目录（`log_path`/`report_path`/`cache_path`）、工具路径
+（`browser_path`/`allure_path`/`ffmpeg_path`）、`log.*`（sink 在导入时建好）、
+`record.enabled`、`report.single_mode`、`run.parallel`。
 
-```python
-from just_go.config import config
+在 conftest 里给 startup 项赋值**只改缓存、常量不重算**，框架会在会话开始打一条警告
+（带项名与当前值），提示改写 `config.ini`。
 
-config.api.timeout = 60           # 下一次请求生效
-config.image.threshold = 0.90     # 下一次图像比对生效
-config.run.show_browser = False   # 下一个用例启动浏览器时生效
+`config.run.*` 是 runtime 项，但只在**用例启动浏览器时**读取，所以等价于「下一个用例起生效」，
+已经打开的浏览器不会中途重建。
+
+### 三层来源与优先级
+
+```
+显式函数参数  >  conftest.py / 用例里的赋值  >  <项目根>/config.ini  >  框架默认 config.ini
 ```
 
-### 在测试项目里怎么用
+（"代码内缺省值"只在前三层都没有时兜底，`CONFIG_SPEC` 里登记的就是它。）
 
-**1. 覆盖框架默认值**：项目根自建 `config.ini`，只写要改的项，其余沿用框架默认。
-运行前项改这里才生效，运行时项改这里或 conftest 都行：
+### 项目级 `config.ini`
+
+`just-go init` **不生成**这个文件——多数项目用不上。需要时自建，只写要改的项：
 
 ```ini
-# <项目根>/config.ini
 [framework]
 browser_path = C:\Program Files\Google\Chrome\Application\chrome.exe
 
+[run]
+parallel = 4
+window_size = 1920x1080
+viewport = 1920x1080
+
+[record]
+mode = page
+attach_on = failure
+
 [image]
 threshold = 0.90
-
-[api]
-timeout = 60
 ```
 
-**2. 运行时临时改**：写在 `conftest.py` 顶部（对所有用例生效），或用例里改（只对之后的调用生效）：
+里面的路径都是机器相关的，团队各不相同，适合每台机器放一份并加进 `.gitignore`。
 
-```python
-# conftest.py
-from just_go.config import config
+### 自定义业务配置
 
-config.api.timeout = 60
-config.image.threshold = 0.90
-```
-
-```python
-# 某个用例里只影响自己
-def test_xxx(page):
-    config.web.wait_text_timeout = 30_000
-    page.wait_for_text("加载完成")     # 用 30s
-```
-
-**3. 自定义配置节**：项目自己的业务配置也可以写进同一个 `config.ini`，
-`config.<节>.<项>` 直接读（自定义项不做类型转换，读到的是字符串，需要时自己 int/float）：
+项目自己的配置可以写进同一个文件，框架会把未登记的节/项标成 `custom` 并原样返回字符串：
 
 ```ini
-# <项目根>/config.ini
 [project]
 default_user = admin
 order_timeout = 30
@@ -230,63 +259,161 @@ order_timeout = 30
 ```python
 from just_go.config import config
 
-config.project.default_user              # "admin"
-int(config.project.order_timeout)        # 30
+config.project.default_user       # "admin"
+int(config.project.order_timeout) # 30（自定义项不做类型转换）
 ```
 
-**4. 确认当前值**：`just-go config`（全部）、`just-go config image`（单节，含项目自定义节）。
-输出会标出每项的类型与阶段，以及本次加载了哪个项目的 `config.ini`。
+### 查看当前值
 
-**5. 优先级**：显式函数参数 > `conftest.py` / 用例里的赋值 > `<项目根>/config.ini` >
-框架默认 `just_go/configs/config.ini` > 代码内缺省值。
+```bash
+just-go config            # 全部
+just-go config image      # 只看某一节
+```
 
-### 项目 `conftest.py` 与命令行
+输出会标明：测试项目根、本次加载了哪个项目的 `config.ini`、每项的 `(类型, 阶段)` 与说明。
+
+---
+
+## 配置项全表
+
+清单来源是 `just_go._internal.settings.CONFIG_SPEC`，与 `just_go/configs/config.ini` 一一对应。
+
+### `[framework]`
+
+| 项 | 类型 | 阶段 | 说明 |
+| --- | --- | --- | --- |
+| `browser_path` | str | startup | 浏览器可执行文件路径（留空用 Playwright 自带） |
+| `log_path` / `report_path` / `cache_path` | str | startup | 产物目录名（默认 `logs` / `reports` / `cache`） |
+| `allure_path` | str | startup | 留空自动查找：PATH → `~/.just-go/allure/*/bin`（多版本取最新） |
+| `ffmpeg_path` | str | startup | 留空自动查找：PATH → `~/.just-go/ffmpeg` |
+| `allure_install_version` | str | startup | `just-go install allure` 未指定版本时安装的版本（默认 `2.30.0`） |
+| `report_name` | str | runtime | 报告标题（缺省=被测项目名） |
+| `report_language` | str | runtime | 报告语言（默认 `zh`，allure ≥ 2.30 生效） |
+
+路径项填相对路径时基于**框架包目录**解析（兼容旧版内置二进制），填绝对路径直接用。
+
+### `[run]`
+
+| 项 | 类型 | 阶段 | 说明 |
+| --- | --- | --- | --- |
+| `slow_time` | int | runtime | 操作慢速等待毫秒数（默认 500） |
+| `show_browser` | bool | runtime | `True` 显示窗口 / `False` 无头 |
+| `browser_type` | str | runtime | `chromium` / `firefox` / `webkit` |
+| `window_size` | str | runtime | 固定窗口 `宽x高`（如 `1920x1080`）；留空=最大化窗口 |
+| `viewport` | str | runtime | 固定视口 `宽x高`；留空=视口跟随窗口（`no_viewport`） |
+| `storage_state` | str | runtime | 登录态文件路径，留空不启用 |
+| `parallel` | int | startup | 并行 worker 数，`0` = 不并行（`-n` 优先） |
+| `parallel_dist` | str | startup | `load`（按用例）/ `loadfile`（按文件） |
+
+`window_size` 与 `viewport` 解析规则：`1920x1080` 或 `1920 * 1080`；写成 `1920,1080`、
+`1920`、`big` 会抛 `ConfigError`（在**用例启动浏览器时**校验，收集阶段不报错）。
+两者都填且尺寸不同时，窗口按 `window_size`、渲染按 `viewport`，可能出滚动条，框架会告警。
+
+### `[log]`
+
+| 项 | 类型 | 阶段 | 说明 |
+| --- | --- | --- | --- |
+| `format` | str | startup | loguru 格式串，`{extra[case]}` 为用例标识 |
+| `console_level` / `file_level` | str | startup | 控制台 / 文件级别 |
+| `rotation` / `retention` | str | startup | loguru 语法，如 `10 MB` / `7 days` |
+| `max_value_len` | int | runtime | 写进日志的单个值最大长度，超出截断 |
+
+### `[image]`
+
+| 项 | 类型 | 说明 |
+| --- | --- | --- |
+| `similarity` | float | `find_image` 默认相似度门槛（1.0） |
+| `retries` / `retry_interval` | int | `find_image` 重试次数与间隔（毫秒） |
+| `timeout` / `interval` | float | `wait_image` 最长等待与轮询间隔（秒） |
+| `assert_timeout` | float | `assert_image` 默认等待秒数 |
+| `grayscale` / `method` | bool / str | 是否转灰度 / 匹配算法（`ccoeff` / `corr` / `sqdiff`） |
+| `background` / `canvas` / `padding` | int | 整图比对：轮廓阈值 / 归一化画布边长 / 留白 |
+| `fraction` | float | SSIM 最差区域比例（默认 0.05） |
+| `threshold` | float | 整图相似度断言门槛（默认 0.50） |
+
+### `[api]` / `[http]` / `[web]`
+
+| 节 | 项 | 说明 |
+| --- | --- | --- |
+| `api` | `timeout` / `retry_times` | 页面级 `page.api` 的默认超时（秒）与重试次数 |
+| `http` | `timeout` / `retry_times` / `retry_delay` | 独立 `Request` 的超时、重试次数与间隔（秒） |
+| `web` | `wait_text_timeout` | `wait_for_text` 默认等待毫秒数 |
+
+### `[record]`（详见[录屏](#录屏)）
+
+| 项 | 类型 | 阶段 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | bool | startup | 是否录屏（`--record` 优先） |
+| `mode` | str | runtime | `page` / `desktop` |
+| `on_desktop_parallel` | str | runtime | `warn` / `off` / `error` |
+| `framerate` / `out_type` | int / str | runtime | desktop 模式帧率与格式 |
+| `video_size` | str | runtime | page 模式分辨率 |
+| `attach_on` | str | runtime | `failure`（非通过即附加）/ `always` |
+
+### `[report]`
+
+| 项 | 类型 | 阶段 | 说明 |
+| --- | --- | --- | --- |
+| `single_mode` | bool | startup | 单文件 HTML（allure ≥ 2.24）；`yes` 单文件，`no` 目录模式 |
+
+> 单文件报告在 allure 2.24–2.29 曾移除 `--single-file`/`--name`/`--lang`，2.30 恢复。
+> 框架按实测到的 `allure --version` 决定追加哪些参数，低版本不会报未知选项。
+
+---
+
+## 环境变量与 conftest
 
 | 配置 | 位置 | 说明 |
 | --- | --- | --- |
-| `setup_env({...})` | 项目 `conftest.py` | 多环境地址映射（**必改**），写入 `JUSTGO_TEST_BASE_URL` 与报告环境信息 |
-| `setup_env(..., case_base_url=...)` | 项目 `conftest.py` | 测试管理平台用例链接前缀（可选） |
-| `config.run.*` | 项目 `conftest.py` | 运行时覆盖配置，只对本次运行生效 |
-| `--env <名称>` | 命令行 | 选择 `setup_env()` 中的环境 |
-| `JUSTGO_TEST_BASE_URL` | 环境变量 | 被测地址；显式设置时优先级高于 `--env` |
-| `JUSTGO_TEST_CASE_BASE_URL` | 环境变量 | 用例链接前缀，等同 `case_base_url` 参数 |
-| `JUSTGO_PROJECT_ROOT` / `JUSTGO_PROJECT_NAME` | 环境变量 | 由 `just-go run` 自动注入，产物与模板图以此为基准 |
+| `setup_env({...})` | 项目 `conftest.py` | 多环境地址映射（**必须改**），写入 `JUSTGO_TEST_BASE_URL` |
+| `setup_env(..., case_base_url=...)` | 项目 `conftest.py` | 用例管理平台链接前缀（可选） |
+| `config.run.*` | 项目 `conftest.py` | 运行时覆盖，只对本次运行生效 |
+| `--env <名称>` | 命令行 | 选择 `setup_env()` 里的环境，默认 `dev` |
+| `JUSTGO_ENV` | 环境变量 | 当前环境标识，`--env` 会写入它 |
+| `JUSTGO_TEST_BASE_URL` | 环境变量 | 被测地址；**你自己 export 的值优先**，不会被 `--env` 覆盖 |
+| `JUSTGO_TEST_CASE_BASE_URL` | 环境变量 | 用例链接前缀，等同 `case_base_url` |
+| `JUSTGO_PROJECT_ROOT` / `JUSTGO_PROJECT_NAME` | 环境变量 | 由 `just-go run` 注入，产物与模板图以此为基准 |
 | `JUSTGO_OUTPUT_ROOT` | 环境变量 | 等同 `--output` |
-| `JUSTGO_SKIP_PROJECT_VENV` | 环境变量 | 设为任意非空值则跳过项目虚拟环境 |
+| `JUSTGO_SKIP_PROJECT_VENV` | 环境变量 | 非空则跳过项目虚拟环境 |
+| `PYTEST_XDIST_WORKER` | 环境变量 | xdist 注入（`gw0`…）；框架据此隔离产物，项目也可据此隔离自己的资源 |
+
+`setup_env()` 在 conftest 导入时执行，那时 pytest 还没解析参数，所以它会先从 `sys.argv`
+原样取一次 `--env`；插件随后在 `pytest_configure` 用解析后的值再刷新一次——两条路径都能切对地址。
 
 ---
 
 ## 生成的目录结构
 
-### GUI 骨架（`just-go init demo`）
+### GUI（`just-go init demo`）
 
 ```
 demo/
-├─ conftest.py              # 声明框架插件 + 注入被测地址 + page fixture 包装
+├─ conftest.py              # 声明框架插件 + 被测地址 + page fixture 包装
 ├─ pytest.ini               # 收集规则 / 录屏 / 重试 / 报告模式
-├─ Pipfile                  # 项目依赖（just-go、pytest 等）
-├─ cases/                   # 用例，按模块分子目录
-│  ├─ case_base.py          # 用例基类（开启命名校验）
+├─ Pipfile                  # 项目依赖（just-go、pytest、pytest-xdist 等）
+├─ .gitignore
+├─ README.md                # 本项目说明
+├─ cases/
+│  ├─ case_base.py          # 用例基类（metaclass=CaseControl 开启命名校验）
 │  └─ login/
 │     ├─ test_login_1.py
 │     └─ test_login_2.py
-├─ pages/                   # 页面对象
+├─ pages/
 │  ├─ __init__.py           # PageExport：页面 + 断言统一出口
 │  ├─ base_page.py          # BasePage / AsyncBasePage
 │  ├─ asserts/asserts.py    # 断言集合（内置 + 自定义）
 │  └─ login_page/
 │     ├─ login_page_ele.py  # 只写元素
 │     └─ login_page.py      # 只写业务动作
-├─ images/                  # 屏幕找图的模板图（IMAGE_PATH 就是项目根）
-└─ tag/login.csv            # 用例登记（可选）
+├─ images/                  # 屏幕找图模板图（也可放别处，路径按项目根解析）
+└─ tag/login.csv            # 用例登记（可选，删掉则不做筛选）
 ```
 
-### API 骨架（`just-go init "demo[api]"`）
+### API（`just-go init "demo[api]"`）
 
 ```
 demo/
-├─ conftest.py
-├─ pytest.ini / Pipfile
+├─ conftest.py / pytest.ini / Pipfile / .gitignore / README.md
 ├─ apis/
 │  ├─ __init__.py           # 统一导出
 │  ├─ base.py               # BaseApi，继承框架 Request
@@ -297,22 +424,57 @@ demo/
 └─ tag/api.csv
 ```
 
-`[all]` 同时生成两套。
+`[all]` 同时生成两套（`apis/` + `pages/` + 两个 `tag/*.csv`）。生成后会尝试创建项目级 pipenv
+虚拟环境并安装依赖；机器上没有 pipenv 时只提示跳过，不影响目录创建。
 
 ---
 
-## 环境要求
+## 内置断言清单
+
+`SyncAssert` / `AsyncAssert` 各 52 个方法（28 个正向 + 24 个反向），两套名字与语义完全一致。
+`page.assert_xxx(...)` 由 `PageExport.__getattr__` 转发，`locator` 参数可传 `Element` 或 selector 字符串。
+
+| 类别 | 正向方法 |
+| --- | --- |
+| 数据 | `assert_equal` / `assert_in` / `assert_true` / `assert_false` / `assert_re_check_equal` |
+| 可见性 | `assert_visible` / `assert_hidden` / `assert_attached` / `assert_empty` / `assert_count` |
+| 文本 | `assert_text` / `assert_text_contains` / `assert_value` / `assert_values` |
+| 状态 | `assert_checked` / `assert_enabled` / `assert_disabled` / `assert_editable` / `assert_focused` |
+| 属性 | `assert_attribute` / `assert_id` / `assert_class` / `assert_class_contains` |
+| 页面 | `assert_url` / `assert_title` |
+| 图像 | `assert_image` / `assert_image_similar` |
+
+除 `assert_true` / `assert_false` / `assert_re_check_equal` / `assert_re_check_not_equal` 这 4 个
+（它们本身就是或已经包含取反语义）外，其余正向断言都有对应的 `assert_not_xxx` 反向方法。
+反向断言同样是 `SyncAssert` / `AsyncAssert` 上的**真实方法定义**，IDE 有补全、跳转与参数提示。
+
+`assert_hidden` 的语义是「不存在**或**不可见」；只想断言「存在但不可见」用 `assert_not_visible`；
+想断言「从 DOM 彻底消失」用 `assert_not_attached`。
+
+数据断言不会等待；UI 断言全部走 Playwright 的自动等待重试——**不要自己取文本再比较**。
+
+---
+
+## 环境要求与依赖分工
 
 - **Python** 3.10+
-- **平台** Windows / Linux（Linux 桌面录屏需 X11 环境）
-- **浏览器** `just-go install playwright` 自动装 Chromium，也可在 `config.framework.browser_path` 指向本机 Chrome / Edge
-- **Allure 报告** 需要 Java：`just-go install allure` 会自动尝试安装 JDK
-- **ffmpeg** `desktop` 桌面录屏需要：`just-go install ffmpeg` 一次安装，所有项目共用。
-  默认的 `page` 页面录制不需要它，用的是 `just-go install playwright` 顺带安装的
-  Playwright 专用 ffmpeg 二进制
-- **图像识别** 可选依赖：`pipenv install "just-go[image]"`（numpy / opencv-python-headless / pillow / mss）
+- **平台** Windows / Linux（desktop 录屏在 Linux 需 X11）
+- **浏览器 / Allure / ffmpeg** 由 `just-go install` 管到用户目录（`~/.just-go`），
+  与虚拟环境解耦，所有项目共用
+- **Allure 报告**需要 Java；`just-go install allure` 会尝试自动装 JDK
+  （Windows 走 winget 装 Temurin JDK，Linux 走 apt 装 OpenJDK 17），失败时给出手动指引
+- **图像识别**为可选依赖：`pipenv install "just-go[image]"`
+  （numpy / opencv-python-headless / pillow / mss）
 
-### 图像能力分工（`just_go.image`）
+### 三方分工
+
+| 层 | 内容 | 谁安装 |
+| --- | --- | --- |
+| 框架本体 | `just-go` 及其运行依赖：playwright、pytest、loguru、allure-python-commons、requests、faker、pipenv | `pip install just-go` |
+| 测试项目 | 项目自己的第三方包 + `pytest-xdist` 等 | 项目 `Pipfile`，由 `just-go init` 生成并安装 |
+| 系统工具 | Chromium、allure、ffmpeg | `just-go install`，装到 `~/.just-go` |
+
+### 找图与整图比对
 
 | 能力 | 入口 | 位置敏感 | 适用 |
 | --- | --- | --- | --- |
@@ -321,93 +483,86 @@ demo/
 
 `compare_image(reference, actual=None, normalize=False, fraction=0.05, background=240, canvas=900, padding=20)`：
 
-- `reference` / `actual` 支持文件路径、`PIL.Image`、numpy 图像（灰度或 BGR/BGRA）、PNG·JPEG 字节
-  （`locator.screenshot()` 的返回值可直接传）；省略 `actual` 时截当前全屏。
-- 返回值 `SimilarityResult`：`ssim_worst`（**主判据**：SSIM 图里最差 `fraction` 区域均值）、
-  `ssim_mean`（物体区整体 SSIM）、`iou`（轮廓 IoU）、`aspect_ref` / `aspect_act` / `aspect_err`、
-  `size_ref` / `size_act` / `size_match` / `resized` / `normalized`。
-- `normalize=True`：先裁物体轮廓、等比缩放进 `canvas` 画布并居中——画布大小、物体位置不同的
-  白底渲染图可比；`False`（默认）直接按像素比，尺寸不同时把 `actual` 缩放到 `reference` 尺寸并
-  在结果里标 `resized=True`。
-- 为什么用 SSIM 而不是 `find_image` 分数：模板匹配会平移去找最像的位置，整幅图当模板时
-  大面积一致会稀释局部差异（实测删掉整条引脚仍有 0.91）；SSIM 取最差 5% 区域后能降到
-  0.47。整体 SSIM 同样会被稀释（删引脚后整体仍有 0.97）。
-- 有关卡阈值时用断言版：`page.assert_image_similar(expected, actual=None, threshold=0.50, measure="worst")`，
-  反向 `page.assert_not_image_similar(...)`；失败文案带 worst/mean SSIM、IoU、长宽比偏差、两边尺寸。
-  默认 0.50 是粗比对门槛，光照可控的截图基线建议 0.90+。
-- 出图：`ssim_heatmap(...)` 返回 JET 配色的 BGR 热力图（蓝=差异大），`to_png_bytes(...)` 转 PNG
-  字节，可直接 `allure.attach`。
-
-### 依赖分工
-
-- 框架本体（`just-go`）声明了 playwright / pytest 生态之外的运行依赖：loguru、allure-python-commons、requests、faker
-- 测试项目依赖由项目 `Pipfile` 决定：`just-go init` 自动生成并安装
-- 系统级工具（浏览器、allure、ffmpeg）由 `just-go install` 管理，与虚拟环境解耦
+- 主判据是 `ssim_worst`：SSIM 图里最差 `fraction`（默认 5%）区域的均值。整体 SSIM 会被
+  大面积一致稀释——实测删掉一处结构后整体仍有 0.97，最差区域已降到 0.47。
+- `normalize=True` 先裁物体轮廓、等比缩放进 `canvas` 画布并居中，适合画布大小/位置不同的
+  白底渲染图；`False` 时尺寸不同会把 `actual` 缩放到 `reference` 尺寸并标 `resized=True`。
+- 输入支持路径 / `PIL.Image` / numpy 图像 / PNG·JPEG 字节（`locator.screenshot()`
+  的返回值可直接传）；省略 `actual` 时截当前全屏。
+- 断言版：`page.assert_image_similar(expected, actual=None, threshold=0.50, measure="worst")`，
+  失败文案带 worst/mean SSIM、IoU、长宽比偏差与两边尺寸；差异区域可用 `ssim_heatmap(...)`
+  出热力图（JET 配色，蓝=差异大）。
+- 默认门槛 0.50 是粗比对；光照可控的截图基线建议 0.90+。
 
 ---
 
 ## 常见问题
 
-**录屏没有产出 / 提示 ffmpeg 未安装？**
-先确认 `config.record.mode`：
-- `page`（默认）：不需要系统 ffmpeg，需要 Playwright 自带的编码器——`just-go install playwright`
-  （会顺带执行 `playwright install ffmpeg`）。报 `Video rendering requires ffmpeg binary`
-  就是这个缺了。
-- `desktop`：`just-go install ffmpeg`。装到 `~/.just-go/ffmpeg` 后立即被识别，无需重开终端。
+**用例名报 `CaseError`？**
+框架校验的是「方法名必须包含所在文件名」：`test_login_2346.py` 里只能是 `test_login_2346`。
+一个文件放一条用例，多写请复制新文件。
 
-**并行（`-n`）下录屏呢？**
-`page` 模式可并行，每个标签页/弹窗各一段视频；`desktop` 模式不行，按
-`config.record.on_desktop_parallel`（`warn` / `off` / `error`）处理，详见「并行执行」一节。
+这个校验由 `CaseBase` 的 `metaclass=CaseControl` 在**类定义时**执行，只对继承 `CaseBase`
+的用例类生效；不继承基类的普通函数式用例不受约束。`cases/case_base.py`（基类文件）本身不校验。
+校验失败会在**收集阶段**直接报错中断，不会等到运行时。
 
-**只看到失败用例的视频，通过的没有？**
-默认 `config.record.attach_on = failure`：**非通过就附加**——断言失败、setup 报错、teardown 报错都会附，
-只有真正 passed 的用例跳过。改成 `always` 后每条用例都附视频（报告会变大），
-也可用 `--record-attach=always` 临时覆盖。
+**用例收集数量为 0？**
+确认用例函数以 `test_` 开头、位于 `testpaths`（模板为 `cases`）下；如果启用了 tag，
+未在 CSV 登记的用例会被跳过并告警。
+
+**用例被自动跳过？**
+两种原因：`tag/<模块>.csv` 的 `跳过原因` 有内容；或已启用 tag 但该用例没有登记记录。
+
+**`--tag` 筛选不生效？**
+`tag/` 下的 CSV 路径要和用例目录对应：`cases/login_manage/` → `tag/login_manage.csv`
+（平铺，不是 `tag/login_manage/xxx.csv`）。`just-go run` 的工作目录是项目根，
+`ROOTDIR` 以它为准，路径对不上时框架会警告「未配置 tag 数据，将执行全部用例」。
+
+**`--tag` 表达式写错会怎样？**
+畸形表达式（括号不配对、`L1 and and L2`、缺操作数）会被判为不匹配并跳过全部用例，
+不会挂住进程——求值前先做结构校验。
 
 **并行时页面按窄屏布局渲染、用例随机失败？**
 Windows 并行跑会把多个浏览器窗口级联摆放，最大化窗口的实际像素宽度会缩水。
 用 `config.run.window_size` / `config.run.viewport` 固定尺寸（如都填 `1920x1080`），
 让每次运行的渲染结果一致。
 
+**并行时录屏／报告串了？**
+`page` 模式录屏并行安全；若看到两份报告或缺失结果，先确认用的是 0.4.1 及以上版本
+（早期版本每个进程各生成一份报告）。日志文件带 `-gwN` 后缀属正常。
+
+**只看到失败用例的视频，通过的没有？**
+默认 `config.record.attach_on = failure`：**非通过就附加**——断言失败、setup 报错、
+teardown 报错都会附，只有真正 passed 的跳过。改 `always` 后每条用例都附，可用
+`--record-attach=always` 临时覆盖。
+
+**录屏没有产出？**
+先确认 `config.record.mode`：
+- `page`：不需要系统 ffmpeg，需要 Playwright 自带编码器——`just-go install playwright`
+  会顺带执行 `playwright install ffmpeg`。报 `Video rendering requires ffmpeg binary` 就是缺它。
+- `desktop`：`just-go install ffmpeg`（装到 `~/.just-go/ffmpeg` 后立即识别，无需重开终端）。
+
 **日志出现「ffmpeg 在录制期间已自行退出」？**
-ffmpeg 进程还没等到 `stop()` 就先退出了（被系统/其他程序结束、抓屏设备被占用等），该条用例的录屏不完整。
-日志后面会带上 ffmpeg stderr 的最后一行，那才是真实原因；修复后正常情况不会再出现
-`停止录屏时出错: [Errno 22] Invalid argument`。
-`cache/temp/` 下遗留的 mp4 若 `ffprobe` 报 `moov atom not found`，说明是未封口的旧文件（旧版本残留），可直接删除。
+ffmpeg 还没等到 `stop()` 就先退出了（被系统结束、抓屏设备被占用等），该条用例录屏不完整；
+日志会带上 ffmpeg stderr 的最后一行。旧版本残留的未封口 mp4 用 `ffprobe` 会报
+`moov atom not found`，可直接删除。
 
 **Allure 报告没生成？**
-`just-go install allure`（需要 Java）。即使未装，Allure 原始结果仍保留在 `cache/report/`，装好后可手动生成。
+`just-go install allure`（需要 Java）。即使没装，allure 原始结果仍保留在 `cache/report/`，
+装好后可手动生成。
 
 **浏览器起不来 / Playwright 报错？**
-`just-go install playwright`；若配了 `framework.browser_path`，确认该路径存在。
-报 `Playwright Sync API inside the asyncio loop` 时，检查是否有插件或 `sitecustomize` 提前起了事件循环，
+`just-go install playwright`；配了 `framework.browser_path` 时确认该路径存在。
+报 `Playwright Sync API inside the asyncio loop` 说明有插件或 `sitecustomize` 提前起了事件循环，
 框架会在日志里打印检测到的 loop 与活动任务。
 
-**用例收集数量为 0？**
-`just-go init` 生成的是空白骨架，填充前 0 条属正常。确认用例函数以 `test_` 开头、位于 `cases/` 下。
+**`--env prod` 报「被测地址为空」？**
+`setup_env()` 里该环境的值是空字符串，填上地址或只用已配置的环境。
 
-**用例被自动跳过？**
-两个原因：`tag/<模块>.csv` 的 `跳过原因` 列填了内容；或已启用 tag 但该用例没有登记记录（日志会告警）。
-
-**`--tag` 筛选不生效？**
-确认 `tag/` 目录存在且 CSV 路径与用例目录对应（`cases/login_manage/` → `tag/login_manage.csv`），
-用例ID 与函数名中数字一致。表达式支持 `and` / `or` / 括号，不区分大小写。
-
-**`--env prod` 报"被测地址为空"？**
-`setup_env()` 里该环境的值为空字符串。填上地址，或只使用已配置的环境。
-
-**`--tag` 表达式写错会怎样？**
-畸形表达式（括号不配对、`L1 and and L2`）会被判为不匹配并跳过全部用例，不会挂住进程。
-
-**用例名报 `CaseError`？**
-框架要求方法名包含用例文件名（`test_login_2346.py` 里只能有 `test_login_2346`）。
-一个文件放一条用例，多写就复制新文件。
+**`just-go run` 用的哪个 Python？**
+项目根有 `Pipfile` 且环境已创建时用项目虚拟环境（`pipenv run python -m pytest`），
+否则用当前解释器。想看实际用的环境：`just-go shell demo` 进入后执行 `which python`。
 
 **想直接用 pytest 而不是 `just-go run`？**
-可以。项目根 `conftest.py` 已声明 `pytest_plugins = ["just_go._internal.plugin"]`，直接 `pytest` 效果相同。
-
-**导入 just_go 报 `SoftwareNotInstallError`？**
-项目虚拟环境未创建或依赖不全：在项目目录执行 `pipenv install`，或重新 `just-go init`。
-
-**能同时跑 GUI 和 API 用例吗？**
-可以。`init "demo[all]"` 生成同一项目下的两套；API 用例不请求 `page` fixture，不会启动浏览器。
+可以。项目 `conftest.py` 已声明 `pytest_plugins = ["just_go._internal.plugin"]`，
+在项目根直接 `pytest` 效果相同（显式传 `-p just_go._internal.plugin` 也不冲突）。
