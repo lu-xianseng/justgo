@@ -8,8 +8,10 @@ just-go 框架插件入口
 import asyncio
 import inspect
 import os
+import re
 import shutil
 import time
+from typing import Optional
 
 import allure
 import pytest
@@ -37,6 +39,8 @@ enable_record = False
 # 录屏方式（page / desktop）与 desktop 模式的并行处置策略，在 pytest_configure 里解析
 record_mode = "page"
 desktop_record_on_parallel = "warn"
+#: 录屏附件时机：True = 仅失败用例附加（默认），False = 全部用例附加
+record_attach_on_failure_only = True
 # storage_state 缺失只在首次提示一次，避免每个用例启动浏览器都刷一遍警告
 _storage_state_missing_warned = False
 # desktop 录屏 + 并行 + on_desktop_parallel=error 时的报错信息，收集阶段再终止
@@ -194,6 +198,14 @@ def pytest_addoption(parser):
         help="启用录屏功能 (yes/no)；不传时用 config.record.enabled",
     )
     parser.addoption(
+        "--record-attach",
+        action="store",
+        default=None,
+        choices=["failure", "always"],
+        help="录屏附件写入报告的时机：failure=仅失败用例（默认）/ always=全部用例；"
+        "不传时用 config.record.attach_on",
+    )
+    parser.addoption(
         "--env",
         action="store",
         default=None,
@@ -223,6 +235,25 @@ def _config_bool(value) -> bool:
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in ("yes", "true", "1", "on")
+
+
+def _parse_attach_on(value) -> bool:
+    """把 config.record.attach_on / --record-attach 统一成「是否仅失败才附加」。
+
+    接受 failure / fail / failed / only-failure（默认，仅失败用例）与
+    always / all / yes / true（全部用例），大小写、连字符不敏感——写成
+    "only_failure" 这类变体不该让整轮测试因为一个配置值而报错。
+    """
+    text = str(value if value is not None else "failure").strip().lower()
+    text = text.replace("_", "-").replace(" ", "-")
+    if text in ("always", "all", "yes", "true", "1", "on"):
+        return False
+    if text in ("failure", "fail", "failed", "only-failure", "failure-only", "no", "false", "0", "off"):
+        return True
+    raise ConfigError(
+        f"config.record.attach_on 只能是 failure（仅失败用例）或 always（全部用例），"
+        f"当前值：{value!r}"
+    )
 
 
 def _apply_worker_isolation() -> str:
@@ -346,6 +377,11 @@ def pytest_configure(config):
         global enable_record
         enable_record = True
     _resolve_record_mode()
+    global record_attach_on_failure_only
+    attach_option = config.getoption("--record-attach")
+    record_attach_on_failure_only = _parse_attach_on(
+        attach_option if attach_option is not None else settings_config.record.attach_on
+    )
     single_option = config.getoption("--report-single-mode")
     generate_report.single_file = _config_bool(
         settings_config.report.single_mode if single_option is None else single_option != "no"
@@ -407,6 +443,13 @@ def pytest_runtest_makereport(item, call):
     # 未采用 tag 模式（或用例名无 ID）时，标题直接用用例描述
     allure.dynamic.title(f"{test_id}-{doc_string}" if test_id else doc_string)
     report = outcome.get_result()
+    # 记录各阶段是否失败：录屏附件要按「整条用例是否通过」决定，
+    # 而 teardown 的 report.passed 只代表 teardown 自己没报错。
+    stages = getattr(item, "_justgo_stages", None)
+    if stages is None:
+        stages = item._justgo_stages = {"setup": False, "call": False, "teardown": False}
+    if report.failed:
+        stages[report.when] = True
     custom_logger.attach_logs_to_allure(
         report.when if report.when != "call" else "case"
     )
@@ -432,41 +475,96 @@ def pytest_runtest_makereport(item, call):
             except Exception as e:
                 logger.error(f"无法添加附件: {e}")
 
-    # 录屏附件在 fixture 的 finally 里统一处理（页面/桌面两种模式共用）：
-    # 同步与异步 API 取视频文件的方式不同，放在这里拿不到异步 loop。
-    # 见 _page_record_done / _attach_desktop_record。
+    # 录屏附件：fixture 收尾时只把文件路径挂到 item 上，到这里才判断要不要附加。
+    # `failure` 语义是「非通过就附加」——setup 报错、断言失败、teardown 报错都算，
+    # 只有真正 passed 才跳过，所以必须等 teardown 汇总结果。
+    if report.when == "teardown":
+        _attach_test_record(item, report)
 
 
 def _attach_desktop_record(item) -> None:
-    """desktop 模式：把 ffmpeg 录屏挂进报告并删除文件。
+    """desktop 模式：fixture 收尾时只记下录屏路径，等 teardown 报告出来再决定是否附加。
 
-    在 fixture 的 finally 里调用（此时 `record.stop()` 已让 ffmpeg 收尾落盘）。
     用 `take_record_file()` 取走而不是只读：Windows 上文件删不掉时，下一条用例
     的 teardown 不会把同一条视频重复 attach 进报告。
     """
     video_file = record.take_record_file()
-    if not video_file:
+    if video_file:
+        item._justgo_videos = [video_file]
+
+
+def _attach_test_record(item, report) -> None:
+    """teardown 阶段根据整条用例的结果决定是否附加录屏。
+
+    `failure` 语义是「**非通过**就附加」：断言失败（call）、fixture/登录等
+    setup 报错、teardown 报错都算，只有真正 passed 的用例才跳过。
+
+    注意不能直接用 teardown 的 `report.passed`：它只表示「teardown 这段没抛
+    异常」，用例本身失败时它照样是 True。必须汇总三个阶段的结果。
+    """
+    videos = _take_videos(item)
+    if not videos:
         return
-    failed = bool(getattr(item, "_justgo_failed", False))
-    on_failure_only = (settings_config.record.attach_on or "failure").strip().lower() != "always"
-    if not on_failure_only or failed:
-        try:
-            allure.attach.file(
-                video_file,
-                name="Test Record",
-                attachment_type=record.attachment_type,
+    # teardown 的 report.passed 只代表「teardown 这段没抛异常」，用例本身失败时
+    # 它照样是 True；因此汇总三个阶段：call 必须 passed，setup/teardown 都不能 failed。
+    stages = getattr(item, "_justgo_stages", {})
+    call_passed = getattr(item, "_justgo_failed", None) is False
+    use_case_passed = call_passed and not stages.get("setup") and not report.failed
+    attach = not (record_attach_on_failure_only and use_case_passed)
+    if attach:
+        multi = len(videos) > 1
+        for index, path in enumerate(videos):
+            # video.path() 返回的是 Path 对象，统一转字符串后再判断扩展名/attach
+            path = str(path)
+            name = f"Test Record (page {index + 1})" if multi else "Test Record"
+            # page 模式是 webm，desktop 模式按配置出 mp4/webm
+            attachment_type = (
+                allure.attachment_type.WEBM
+                if path.lower().endswith(".webm")
+                else record.attachment_type
             )
-        except Exception as exc:  # noqa: BLE001  附件失败不应改变用例结果
-            logger.warning(f"录屏文件未能写入报告：{video_file}（{exc}）")
-    try:
-        os.remove(video_file)
-    except Exception:
-        # 刚 stop 的 ffmpeg 可能还没释放句柄，重试一次再放弃
-        time.sleep(2)
+            try:
+                allure.attach.file(path, name=name, attachment_type=attachment_type)
+            except Exception as exc:  # noqa: BLE001  附件失败不应改变用例结果
+                logger.warning(f"录屏文件未能写入报告：{path}（{exc}）")
+    _remove_videos(videos)
+
+
+def _take_videos(item) -> list:
+    """取出该用例收集到的录屏文件（page 模式可能多段，desktop 只有一段）"""
+    videos = list(getattr(item, "_justgo_videos", []) or [])
+    item._justgo_videos = []
+    return videos
+
+
+def _remove_videos(paths) -> None:
+    """删除已处理的录屏文件；Windows 上句柄可能还没释放，重试一次"""
+    for path in paths:
         try:
-            os.remove(video_file)
+            os.remove(path)
         except OSError:
-            logger.warning(f"录屏文件未能删除，已保留: {video_file}")
+            time.sleep(2)
+            try:
+                os.remove(path)
+            except OSError:
+                logger.warning(f"录屏文件未能删除，已保留：{path}")
+
+
+def _parse_size(value, option: str) -> Optional[dict]:
+    """把 "1920x1080" / "1920 * 1080" 解析成 {"width":..,"height":..}；留空返回 None。
+
+    Playwright 的 `--window-size` 与 `viewport` 都要求具体像素，配置写成
+    "1920,1080" 或写错单位时只会得到难以定位的浏览器报错，这里提前校验。
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    m = re.match(r"^(\d+)\s*[x*]\s*(\d+)$", text)
+    if not m:
+        raise ConfigError(
+            f"config.{option} 需为 宽x高（如 1920x1080），当前值：{value!r}"
+        )
+    return {"width": int(m.group(1)), "height": int(m.group(2))}
 
 
 def _page_setup() -> dict:
@@ -476,6 +574,13 @@ def _page_setup() -> dict:
     - launch：浏览器进程参数（args / headless / slow_mo / 沙箱 / 可执行文件路径）；
     - context：上下文参数（视口 / CSP / 证书 / 登录态）。storage_state 只对
       new_context() 生效，launch_persistent_context() 不接受该参数。
+
+    窗口与视口：
+    - `run.window_size` 固定浏览器窗口（替换默认的 --start-maximized）；
+    - `run.viewport` 固定页面视口，此时不再用 no_viewport。
+    并行跑时 Windows 会把多个浏览器窗口级联摆放，最大化窗口的实际像素宽度会缩水，
+    页面按窄屏布局渲染（例如表格把「操作」列挪进固定列），用例就会随机失败；
+    固定这两个值可让每次运行的渲染结果一致。
     """
 
     browser_type = (config.run.browser_type or "chromium").strip().lower()
@@ -484,10 +589,26 @@ def _page_setup() -> dict:
             f"不支持的浏览器类型: {browser_type}（仅支持 chromium/firefox/webkit）"
         )
 
+    window_size = _parse_size(config.run.window_size, "run.window_size")
+    viewport = _parse_size(config.run.viewport, "run.viewport")
+    # 无头模式下 Playwright 会按 window-size 设置视口，与固定视口冲突时以 viewport 为准；
+    # 两者都给且不一致时给出提示，避免“配了却没生效”的困惑
+    if window_size and viewport and window_size != viewport:
+        logger.warning(
+            f"config.run.window_size={config.run.window_size} 与 "
+            f"config.run.viewport={config.run.viewport} 不一致："
+            "窗口按 window_size 设置，页面渲染按 viewport，可能出现滚动条"
+        )
+
+    launch_args = []
+    if window_size:
+        # 固定窗口时不能再最大化：--start-maximized 会让窗口尺寸跟着屏幕走
+        launch_args.append(f"--window-size={window_size['width']},{window_size['height']}")
+    else:
+        launch_args.append("--start-maximized")
+
     launch_setup = {
-        "args": [
-            "--start-maximized",
-        ],
+        "args": launch_args,
         # Playwright 默认 chromiumSandbox=False 会自动追加 --no-sandbox，
         # 浏览器顶部会出现“不受支持的命令行标记”横幅；显式开启沙箱即可消除。
         "chromium_sandbox": True,
@@ -500,8 +621,12 @@ def _page_setup() -> dict:
     context_setup = {
         "bypass_csp": True,
         "ignore_https_errors": True,
-        "no_viewport": True,
     }
+    if viewport:
+        # 显式给 viewport 时不能同时留 no_viewport（后者会让 viewport 失效）
+        context_setup["viewport"] = viewport
+    else:
+        context_setup["no_viewport"] = True
 
     storage_state = (config.run.storage_state or "").strip()
     if storage_state:
@@ -613,7 +738,7 @@ def _start_page_record(page_setup: dict) -> PageRecorder | None:
 
 
 def _page_record_done(recorder: PageRecorder | None, item, resolve=None) -> None:
-    """用例结束：把已落盘的页面录制挂进报告，再删除文件。
+    """用例结束：收集已落盘的页面录制文件，暂存到 item 上，等 teardown 报告出来再决定是否附加。
 
     必须在 context.close() **之后**调用（Playwright 关页面时才写盘），
     且要在失败截图之后（截图需要页面仍然打开）。`resolve` 是异步模式下
@@ -621,15 +746,10 @@ def _page_record_done(recorder: PageRecorder | None, item, resolve=None) -> None
     """
     if recorder is None:
         return
-    failed = bool(getattr(item, "_justgo_failed", False))
-    on_failure_only = (settings_config.record.attach_on or "failure").strip().lower() != "always"
-    paths = recorder.attach(on_failure_only, failed, resolve=resolve)
+    found = recorder.collect(resolve=resolve)
     recorder.clear()
-    for path in paths:
-        try:
-            os.remove(path)
-        except OSError as exc:
-            logger.warning(f"录屏文件未能删除，已保留：{path}（{exc}）")
+    if item is not None and found:
+        item._justgo_videos = [path for _, path in found]
     _cleanup_video_dir(recorder)
 
 

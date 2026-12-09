@@ -3,6 +3,36 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 版本号递增规则：修复 `x.y.patch+1`，新功能 `x.minor+1`，不兼容变更 `major+1`。
 
+## [0.4.1] - 2026-12-09
+
+### 新增
+- **固定浏览器窗口与视口**（`config.run.window_size` / `config.run.viewport`，如 `1920x1080`）：
+  并行跑时 Windows 会把多个浏览器窗口级联摆放，最大化窗口的实际像素宽度会缩水，
+  页面切到窄屏布局（例如表格把「操作」列挪进固定列），用例因此随机失败。
+  配置后启动参数改用 `--window-size=W,H`（替掉 `--start-maximized`），
+  并给 `new_context` 显式 `viewport`（不再用 `no_viewport`），渲染尺寸每次一致。
+  两者都留空时保持原行为；都填且不一致时告警提示可能出滚动条。
+- **录屏附件时机支持命令行覆盖**：`--record-attach=failure|always`，不传时用
+  `config.record.attach_on`；取值对大小写、连字符宽容（`fail`、`only_failure` 等都能识别）。
+
+### 修复
+- **`attach_on = failure` 漏掉非断言失败**：此前只看 call 阶段的 `report.failed`，
+  且 teardown 的 `report.passed` 只代表「teardown 自己没抛异常」——用例失败时它仍是 True，
+  导致失败用例的录屏进不了报告。现在汇总 setup/call/teardown 三个阶段，
+  **非通过就附加**（断言失败、setup 报错、teardown 报错都算），只有真正 passed 才跳过。
+- **录屏附件静默丢失**：`video.path()` 返回的是 `Path` 对象，直接 `.lower()` 抛
+  `AttributeError`，异常被兜底吞掉，视频既不进报告也看不出原因；统一转字符串后再判断类型。
+
+### 变更
+- 录屏附件改为在 teardown 汇总结果后统一处理（page 多段、desktop 单段同一路径），
+  fixture 收尾时只记录文件路径。
+
+### 测试
+- 新增 28 项：固定窗口/视口的参数组合与非法值校验、attach 时机（通过/断言失败/setup 报错/
+  teardown 报错/always）、`_parse_attach_on` 各种写法、多标签页附件命名。
+- 端到端：`window_size=viewport=1600x900` 时 `page.viewport_size` 即为该尺寸；
+  通过用例无录屏附件、失败用例有 `Test Record`；`always` 与 `--record-attach=failure` 均按预期。
+
 ## [0.4.0] - 2026-12-08
 
 ### 新增

@@ -62,9 +62,17 @@ CONFIG_SPEC: Dict[Tuple[str, str], Tuple[str, Any, str, str]] = {
     ("run", "show_browser"): (
         "bool", True, RUNTIME, "True 显示窗口 / False 无头（启动浏览器时读取）"
     ),
+    ("run", "window_size"): (
+        "str", "", RUNTIME,
+        "浏览器窗口大小 宽x高（如 1920x1080），留空=最大化窗口",
+    ),
     ("run", "browser_type"): ("str", "chromium", RUNTIME, "chromium / firefox / webkit"),
     ("run", "storage_state"): (
         "str", "", RUNTIME, "登录态文件路径，留空不启用（启动浏览器时读取）"
+    ),
+    ("run", "viewport"): (
+        "str", "", RUNTIME,
+        "固定视口 宽x高（如 1920x1080）；留空=视口跟随窗口大小",
     ),
     ("run", "parallel"): (
         "int", 0, STARTUP, "并行 worker 数，0=不并行（just-go run 启动 pytest 前读取）"
@@ -129,7 +137,7 @@ CONFIG_SPEC: Dict[Tuple[str, str], Tuple[str, Any, str, str]] = {
     ),
     ("record", "attach_on"): (
         "str", "failure", RUNTIME,
-        "录屏附件写入报告的时机：failure=仅失败用例 / always=每条用例",
+        "录屏附件写入报告的时机：failure=仅失败用例（默认）/ always=每条用例",
     ),
     # ---- [report] ----
     ("report", "single_mode"): (

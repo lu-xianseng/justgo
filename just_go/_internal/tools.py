@@ -508,11 +508,11 @@ class PageRecorder:
         if all(p is not page for p, _ in self.__videos):
             self.__videos.append((page, page.video))
 
-    def attach(self, on_failure_only: bool, failed: bool, resolve=None) -> list:
-        """把已落盘的录制文件挂到 allure，返回所有可用的文件路径。
+    def collect(self, resolve=None) -> list:
+        """收集已落盘的录制文件，返回 [(页面序号, 路径), ...] —— 不做 attach。
 
-        返回的是**全部已落盘文件**，而不是只返回 attach 成功的那些：调用方需要
-        据此删除，否则未 attach 的视频（用例通过时）会一直堆在 cache 目录里。
+        是否把视频写进报告由调用方在 teardown 阶段按「非通过才附加」决定：
+        用例可能在 setup/teardown 阶段出错，fixture 收尾时还拿不到最终结果。
 
         `resolve` 用于异步 API：`video.path()` 在 async 模式下返回协程，
         由调用方传入 `lambda video: loop.run_until_complete(video.path())`。
@@ -528,10 +528,21 @@ class PageRecorder:
                 continue
             if not path or not os.path.exists(path):
                 continue
+            found.append((index + 1, path))
+        return found
+
+    def attach(self, on_failure_only: bool, failed: bool, resolve=None) -> list:
+        """把已落盘的录制文件挂到 allure，返回所有可用的文件路径。
+
+        注意：只会看 `failed` 这一路信号，无法覆盖 setup/teardown 阶段报错；
+        插件里已改用 :meth:`collect` + teardown 汇总结果判断，这里保留供外部调用。
+        """
+        found = []
+        for index, path in self.collect(resolve=resolve):
             found.append(path)
             if on_failure_only and not failed:
                 continue
-            name = "Test Record" if page is self.__main_page else f"Test Record (page {index + 1})"
+            name = "Test Record" if index == 1 else f"Test Record (page {index})"
             try:
                 allure.attach.file(path, name=name, attachment_type=_VIDEO_ATTACHMENT_TYPE)
             except Exception as exc:  # noqa: BLE001  附件失败不应改变用例结果

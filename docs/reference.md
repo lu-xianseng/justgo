@@ -27,6 +27,7 @@
 | `--env <名称>` | 运行环境（dev/test/prod），配合 `setup_env()` 切换被测地址 |
 | `--tag <表达式>` | 按 tag 表达式筛选，支持 `and` / `or` / 括号 |
 | `--record=yes\|no` | 录屏开关（也可写在项目 `pytest.ini`）；都不传时用 `config.record.enabled` |
+| `--record-attach=failure\|always` | 录屏附件时机：`failure` 仅非通过用例（默认），`always` 全部；不传时用 `config.record.attach_on` |
 | `--report-single-mode=yes\|no` | `yes` 单文件 HTML（默认）/ `no` 目录模式；不传时用 `config.report.single_mode` |
 | `--reruns=<n>` / `--reruns-delay=<s>` | 失败重试次数与间隔 |
 | `-n <N>` / `--parallel <N>` | 并行执行（pytest-xdist）的 worker 数，`0` 表示不并行；不传时用 `config.run.parallel` |
@@ -149,6 +150,8 @@ parallel_dist = load
 | | `show_browser` | runtime | `True` 显示窗口 / `False` 无头 |
 | | `browser_type` | runtime | `chromium` / `firefox` / `webkit` |
 | | `storage_state` | runtime | 登录态文件路径，留空不启用 |
+| | `window_size` | runtime | 固定浏览器窗口 `宽x高`（如 `1920x1080`）；留空=最大化窗口 |
+| | `viewport` | runtime | 固定页面视口 `宽x高`；留空=视口跟随窗口 |
 | | `parallel` | startup | 并行 worker 数，`0` = 不并行（`-n` 优先） |
 | | `parallel_dist` | startup | 用例分配方式：`load`（按用例）/ `loadfile`（按文件） |
 | `log` | `format` / `console_level` / `file_level` / `rotation` / `retention` | startup | 日志格式、级别、轮转（sink 在导入时建好） |
@@ -167,7 +170,7 @@ parallel_dist = load
 | | `on_desktop_parallel` | runtime | desktop 模式遇并行：`warn` / `off`（自动关闭）/ `error`（跳过录屏并报错） |
 | | `framerate` / `out_type` | runtime | desktop 模式的抓屏帧率 / 输出格式（`mp4` / `webm`） |
 | | `video_size` | runtime | page 模式录制分辨率（`1280x720`），留空按窗口实际大小 |
-| | `attach_on` | runtime | 录屏附件写入报告时机：`failure`（默认）/ `always` |
+| | `attach_on` | runtime | 录屏附件写入报告时机：`failure`（默认，非通过才附加）/ `always`（全部） |
 | `report` | `single_mode` | startup | 单文件报告模式（`--report-single-mode` 优先） |
 
 改 `config.ini` 后需重启进程才生效；运行时项也可以在 `conftest.py` 里直接赋值：
@@ -357,7 +360,14 @@ demo/
 `config.record.on_desktop_parallel`（`warn` / `off` / `error`）处理，详见「并行执行」一节。
 
 **只看到失败用例的视频，通过的没有？**
-默认 `config.record.attach_on = failure`。改成 `always` 后每条用例都附视频（报告会变大）。
+默认 `config.record.attach_on = failure`：**非通过就附加**——断言失败、setup 报错、teardown 报错都会附，
+只有真正 passed 的用例跳过。改成 `always` 后每条用例都附视频（报告会变大），
+也可用 `--record-attach=always` 临时覆盖。
+
+**并行时页面按窄屏布局渲染、用例随机失败？**
+Windows 并行跑会把多个浏览器窗口级联摆放，最大化窗口的实际像素宽度会缩水。
+用 `config.run.window_size` / `config.run.viewport` 固定尺寸（如都填 `1920x1080`），
+让每次运行的渲染结果一致。
 
 **日志出现「ffmpeg 在录制期间已自行退出」？**
 ffmpeg 进程还没等到 `stop()` 就先退出了（被系统/其他程序结束、抓屏设备被占用等），该条用例的录屏不完整。

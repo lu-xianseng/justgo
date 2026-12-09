@@ -11,6 +11,8 @@ from just_go._internal.plugin import _page_setup, config
 def _restore():
     config.run.browser_type = "chromium"
     config.run.storage_state = ""
+    config.run.window_size = ""
+    config.run.viewport = ""
 
 
 def test_default_browser_type():
@@ -400,3 +402,213 @@ class TestParallelReportGate:
         monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
         tools.GenerateReport().run()
         assert calls == [1]
+
+
+# ---------------------------------------------------------------------------
+# 窗口 / 视口固定：并行时窗口级联会让渲染变窄，需要能锁定尺寸
+# ---------------------------------------------------------------------------
+
+class TestWindowAndViewport:
+    @staticmethod
+    def _setup(width, height):
+        from just_go._internal.settings import CONFIG_SPEC  # noqa: F401
+
+        config.run.window_size = f"{width}x{height}" if width else ""
+
+    def test_default_uses_maximized_and_no_viewport(self):
+        try:
+            _restore()
+            setup = _page_setup()
+            assert setup["launch"]["args"] == ["--start-maximized"]
+            assert setup["context"]["no_viewport"] is True
+            assert "viewport" not in setup["context"]
+        finally:
+            _restore()
+
+    def test_window_size_replaces_maximized(self):
+        """固定窗口时去掉 --start-maximized，否则窗口尺寸仍跟着屏幕走"""
+        try:
+            _restore()
+            config.run.window_size = "1920x1080"
+            setup = _page_setup()
+            assert setup["launch"]["args"] == ["--window-size=1920,1080"]
+            assert "--start-maximized" not in setup["launch"]["args"]
+        finally:
+            _restore()
+
+    def test_viewport_sets_context_and_drops_no_viewport(self):
+        """给了 viewport 就不能留 no_viewport，否则视口配置不生效"""
+        try:
+            _restore()
+            config.run.viewport = "1920 * 1080"
+            setup = _page_setup()
+            assert setup["context"]["viewport"] == {"width": 1920, "height": 1080}
+            assert "no_viewport" not in setup["context"]
+        finally:
+            _restore()
+
+    def test_window_and_viewport_together(self):
+        try:
+            _restore()
+            config.run.window_size = "1600x900"
+            config.run.viewport = "1600x900"
+            setup = _page_setup()
+            assert setup["launch"]["args"] == ["--window-size=1600,900"]
+            assert setup["context"]["viewport"] == {"width": 1600, "height": 900}
+        finally:
+            _restore()
+
+    @pytest.mark.parametrize("bad", ["1920", "1920,1080", "big", "1920x"])
+    def test_invalid_window_size_raises(self, bad):
+        try:
+            _restore()
+            config.run.window_size = bad
+            with pytest.raises(ConfigError, match="window_size"):
+                _page_setup()
+        finally:
+            _restore()
+
+    def test_invalid_viewport_raises(self):
+        try:
+            _restore()
+            config.run.viewport = "full"
+            with pytest.raises(ConfigError, match="viewport"):
+                _page_setup()
+        finally:
+            _restore()
+
+
+# ---------------------------------------------------------------------------
+# 录屏附件时机：failure = 非通过就附加（含 setup/teardown 报错），always = 全部
+# ---------------------------------------------------------------------------
+
+class _FakeReport:
+    def __init__(self, when, passed):
+        self.when = when
+        self.passed = passed
+        self.failed = not passed
+
+
+class _FakeItem:
+    def __init__(self):
+        self.name = "test_x"
+        self._justgo_videos = []
+        # 插件在 call/setup/teardown 阶段写入，默认代表“还没跑到 call”
+        self._justgo_failed = None
+        self._justgo_stages = {"setup": False, "call": False, "teardown": False}
+
+    def as_passed(self):
+        """模拟 call 阶段通过的用例"""
+        self._justgo_failed = False
+        return self
+
+    def as_failed(self):
+        """模拟 call 阶段失败的用例"""
+        self._justgo_failed = True
+        self._justgo_stages["call"] = True
+        return self
+
+    def as_setup_error(self):
+        """模拟 setup 阶段报错的用例（call 未执行，_justgo_failed 保持 None）"""
+        self._justgo_stages["setup"] = True
+        return self
+
+
+def _attach_recorder(monkeypatch):
+    """拦截 allure.attach.file，返回收集到的 (name, type)"""
+    from just_go._internal import plugin
+
+    attached = []
+
+    class _Attach:
+        @staticmethod
+        def file(path, name, attachment_type):
+            attached.append(name)
+
+    class _Allure:
+        attachment_type = type("T", (), {"WEBM": "video/webm"})()
+
+    monkeypatch.setattr(plugin, "allure", type("A", (), {"attach": _Attach, "attachment_type": _Allure.attachment_type}))
+    return plugin, attached
+
+
+class TestRecordAttachOn:
+    def _prepare(self, monkeypatch, tmp_path, failure_only):
+        from just_go._internal import plugin
+
+        plugin_obj, attached = _attach_recorder(monkeypatch)
+        monkeypatch.setattr(plugin, "record_attach_on_failure_only", failure_only)
+        video = tmp_path / "v.webm"
+        video.write_bytes(b"x")
+        item = _FakeItem().as_passed()
+        item._justgo_videos = [str(video)]
+        return plugin_obj, attached, item, video
+
+    def test_failure_mode_skips_passed_case(self, monkeypatch, tmp_path):
+        plugin, attached, item, video = self._prepare(monkeypatch, tmp_path, True)
+        plugin._attach_test_record(item, _FakeReport("teardown", passed=True))
+        assert attached == []
+        assert not video.exists()          # 文件仍要清理，不能一直堆在 cache 里
+
+    def test_failure_mode_attaches_failed_case(self, monkeypatch, tmp_path):
+        """teardown 的 report.passed 用例失败时仍是 True，必须看 call 阶段"""
+        plugin, attached, item, video = self._prepare(monkeypatch, tmp_path, True)
+        plugin._attach_test_record(item.as_failed(), _FakeReport("teardown", passed=True))
+        assert attached == ["Test Record"]
+        assert not video.exists()
+
+    def test_failure_mode_attaches_setup_error(self, monkeypatch, tmp_path):
+        """setup 报错（call 没跑）也算非通过，必须附加"""
+        plugin, attached, item, _ = self._prepare(monkeypatch, tmp_path, True)
+        plugin._attach_test_record(item.as_setup_error(), _FakeReport("teardown", passed=True))
+        assert attached == ["Test Record"]
+
+    def test_failure_mode_attaches_teardown_error(self, monkeypatch, tmp_path):
+        """teardown 自己报错同样附加"""
+        plugin, attached, item, _ = self._prepare(monkeypatch, tmp_path, True)
+        plugin._attach_test_record(item, _FakeReport("teardown", passed=False))
+        assert attached == ["Test Record"]
+
+    def test_always_mode_attaches_passed_case(self, monkeypatch, tmp_path):
+        plugin, attached, item, _ = self._prepare(monkeypatch, tmp_path, False)
+        plugin._attach_test_record(item, _FakeReport("teardown", passed=True))
+        assert attached == ["Test Record"]
+
+    def test_multiple_pages_named_individually(self, monkeypatch, tmp_path):
+        plugin, attached, item, _ = self._prepare(monkeypatch, tmp_path, True)
+        second = tmp_path / "v2.webm"
+        second.write_bytes(b"y")
+        item._justgo_videos.append(str(second))
+        plugin._attach_test_record(item.as_failed(), _FakeReport("teardown", passed=True))
+        assert attached == ["Test Record (page 1)", "Test Record (page 2)"]
+
+    def test_no_videos_is_noop(self, monkeypatch, tmp_path):
+        plugin, attached, item, _ = self._prepare(monkeypatch, tmp_path, False)
+        item._justgo_videos = []
+        plugin._attach_test_record(item, _FakeReport("teardown", passed=True))
+        assert attached == []
+
+
+class TestParseAttachOn:
+    @pytest.mark.parametrize("value", ["failure", "fail", "FAILED", "only-failure", "only_failure"])
+    def test_failure_variants_mean_failure_only(self, value):
+        from just_go._internal.plugin import _parse_attach_on
+
+        assert _parse_attach_on(value) is True
+
+    @pytest.mark.parametrize("value", ["always", "all", "yes", "true", "1"])
+    def test_always_variants_mean_attach_all(self, value):
+        from just_go._internal.plugin import _parse_attach_on
+
+        assert _parse_attach_on(value) is False
+
+    def test_invalid_raises(self):
+        from just_go._internal.plugin import _parse_attach_on
+
+        with pytest.raises(ConfigError, match="attach_on"):
+            _parse_attach_on("sometimes")
+
+    def test_none_defaults_to_failure(self):
+        from just_go._internal.plugin import _parse_attach_on
+
+        assert _parse_attach_on(None) is True
