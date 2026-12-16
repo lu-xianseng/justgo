@@ -26,6 +26,8 @@ from just_go._internal.settings import (
     TMP_REPORT_PATH,
     config,
     is_parallel,
+    playwright_ffmpeg_path,
+    playwright_record_install_hint,
     warn_if_startup_overridden,
     worker_id,
     worker_temp_dir,
@@ -34,8 +36,6 @@ from just_go._internal.settings import config as settings_config
 from just_go._internal.tools import (
     PageRecorder,
     generate_report,
-    playwright_ffmpeg_path,
-    playwright_record_install_hint,
     record,
 )
 from just_go.config import apply_env

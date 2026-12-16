@@ -15,6 +15,13 @@
   （`just-go install record`，或只补那一份 `<当前解释器> -m playwright install ffmpeg`）。
 
 ### 修复
+- **全新环境里 `just-go -h` 直接崩溃**（`ModuleNotFoundError: No module named 'pytest'`）：
+  `cli.py` 为探测 Playwright 编码器而 import `tools.py`，而 `tools.py` 顶层
+  `import pytest` / `import allure`——这两项是测试与报告依赖，不在框架的 `dependencies`
+  里，全新环境只有框架依赖时连帮助都打不开。已把
+  `playwright_ffmpeg_path` / `playwright_record_install_hint` 移到只依赖标准库的
+  `settings.py`（它本就在负责工具路径解析），cli 与 plugin 改从那里导入。
+  新增回归测试：屏蔽 pytest/allure 后导入 cli 并构建 parser。
 - **「本机能跑、换台机器就报错」**：`page` 模式录屏依赖 Playwright 自带的 ffmpeg
   （`ms-playwright/ffmpeg-<revision>/`），它按机器安装、不进项目依赖，新机器上不会
   自动就有。此前没有预检，表现为每条用例在 `context.new_page()` 时才报

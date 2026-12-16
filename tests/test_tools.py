@@ -2,6 +2,7 @@
 """GenerateReport：allure 版本探测与命令组装（单文件 / 中文 / 项目名）"""
 import pytest
 
+import just_go._internal.settings as settings
 import just_go._internal.tools as tools
 from just_go._internal.tools import GenerateReport
 
@@ -428,34 +429,34 @@ class TestPlaywrightFFmpegPath:
     def test_finds_windows_layout(self, monkeypatch, tmp_path):
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
         exe = self._mk(tmp_path, "ffmpeg-1013", "ffmpeg-win64.exe")
-        assert tools.playwright_ffmpeg_path() == str(exe)
+        assert settings.playwright_ffmpeg_path() == str(exe)
 
     def test_finds_linux_layout(self, monkeypatch, tmp_path):
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
         exe = self._mk(tmp_path, "ffmpeg-1009", "ffmpeg-linux")
-        assert tools.playwright_ffmpeg_path() == str(exe)
+        assert settings.playwright_ffmpeg_path() == str(exe)
 
     def test_picks_highest_revision(self, monkeypatch, tmp_path):
         """多个 revision 并存时取最新的那个（Playwright 同样按新→旧探测）"""
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
         self._mk(tmp_path, "ffmpeg-1009", "ffmpeg-win64.exe")
         new = self._mk(tmp_path, "ffmpeg-1013", "ffmpeg-win64.exe")
-        assert tools.playwright_ffmpeg_path() == str(new)
+        assert settings.playwright_ffmpeg_path() == str(new)
 
     def test_missing_dir_returns_empty(self, monkeypatch, tmp_path):
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "nope"))
-        assert tools.playwright_ffmpeg_path() == ""
+        assert settings.playwright_ffmpeg_path() == ""
 
     def test_dir_without_ffmpeg_returns_empty(self, monkeypatch, tmp_path):
         """只有浏览器、没有编码器时不能被误判为已安装"""
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
         self._mk(tmp_path, "chromium-1259", "chrome.exe")
-        assert tools.playwright_ffmpeg_path() == ""
+        assert settings.playwright_ffmpeg_path() == ""
 
     def test_install_hint_uses_current_interpreter(self):
         """提示里的命令必须用当前解释器，否则装到别的 revision 目录仍找不到"""
         import sys
 
-        hint = tools.playwright_record_install_hint()
+        hint = settings.playwright_record_install_hint()
         assert sys.executable in hint
         assert "playwright install ffmpeg" in hint

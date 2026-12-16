@@ -28,8 +28,7 @@ import zipfile
 
 from just_go._internal.settings import FFMPEG_PATH
 from just_go._internal.settings import FRAMEWORK_ROOT as PACKAGE_ROOT
-from just_go._internal.settings import config
-from just_go._internal.tools import playwright_ffmpeg_path
+from just_go._internal.settings import config, playwright_ffmpeg_path
 
 # settings.FRAMEWORK_ROOT 是 just_go 包目录（框架自带 configs/ 就在它下面）；
 # cli 还需要两类路径：

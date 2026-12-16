@@ -26,7 +26,9 @@
 """
 
 import os
+import re
 import shutil
+import sys
 from configparser import ConfigParser, SectionProxy
 from typing import Any, Dict, Optional, Tuple
 
@@ -405,10 +407,8 @@ def _resolve_allure_path() -> str:
 
 def _version_key(path: str) -> tuple:
     """按 (主, 次, 修订) 数值排序版本目录（避免 2.9.0 排在 2.10.0 之后的字典序问题）"""
-    import re as _re
-
     dir_name = os.path.basename(os.path.dirname(os.path.dirname(path)))
-    nums = _re.findall(r"\d+", dir_name)
+    nums = re.findall(r"\d+", dir_name)
     return tuple(int(n) for n in nums[:3]) or (0, 0, 0)
 
 
@@ -449,6 +449,77 @@ def _resolve_ffmpeg_path() -> str:
 FFMPEG_PATH = _resolve_ffmpeg_path()
 
 
+# Playwright 自带的 ffmpeg：与系统 ffmpeg / ~/.just-go/ffmpeg 完全是两份东西。
+# page 模式录屏由 Playwright 自己调用它编码，框架不直接执行，因此只能按
+# Playwright 的目录规则去探测，不能复用 FFMPEG_PATH。
+#
+# 放在本模块而不是 tools.py：tools 会 import pytest / allure（测试与报告依赖），
+# 而 `just-go` CLI 的安装命令也要探测这个路径；放 tools 里会让只装了框架依赖、
+# 没装 pytest 的干净环境连 `just-go -h` 都起不来。settings 只依赖标准库。
+
+
+def _playwright_browsers_dir() -> str:
+    """Playwright 浏览器安装根目录。
+
+    与 Playwright 自身的解析规则保持一致：``PLAYWRIGHT_BROWSERS_PATH`` 非空且不为
+    "0" 时以它为准，否则用各平台默认位置。纯路径计算，不 import playwright。
+    """
+    override = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if override and override != "0":
+        return override
+    if os.name == "nt":
+        return os.path.join(os.environ.get("LOCALAPPDATA", ""), "ms-playwright")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Caches", "ms-playwright")
+    return os.path.join(os.path.expanduser("~"), ".cache", "ms-playwright")
+
+
+def playwright_ffmpeg_path() -> str:
+    """Playwright 自带的 ffmpeg 可执行文件路径（缺失返回空串）。
+
+    目录形如 ``<browsers>/ffmpeg-<revision>``，文件名与平台相关
+    （Windows ``ffmpeg-win64.exe``、Linux x64 ``ffmpeg-linux`` …）。不同
+    Playwright 版本的 revision 会变，所以按前缀匹配而不是写死目录名。
+    """
+    root = _playwright_browsers_dir()
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return ""
+    candidates = []
+    for entry in entries:
+        if not entry.startswith("ffmpeg-") or not os.path.isdir(os.path.join(root, entry)):
+            continue
+        folder = os.path.join(root, entry)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if name == "ffmpeg" or name.startswith("ffmpeg-"):
+                path = os.path.join(folder, name)
+                if os.path.isfile(path):
+                    candidates.append(path)
+    if not candidates:
+        return ""
+
+    # 多个版本并存时取 revision 最大的那个（Playwright 同样按版本新→旧探测）
+    def _revision(path: str) -> int:
+        m = re.search(r"ffmpeg-(\d+)", os.path.basename(os.path.dirname(path)))
+        return int(m.group(1)) if m else 0
+
+    return max(candidates, key=_revision)
+
+
+def playwright_record_install_hint() -> str:
+    """page 模式缺编码器时的提示语：给出与「当前解释器」匹配的安装命令
+
+    必须用跑测试的那个解释器执行，否则装到别的 Playwright 版本对应的 revision
+    目录，测试进程仍然找不到。
+    """
+    return f"`{sys.executable} -m playwright install ffmpeg`"
+
+
 # 图像识别模板图的解析根：就是测试项目根目录。
 # 模板图放哪、用什么目录名由用户自己拼（如 "images/btn"、"assets/img/btn"），框架不预设目录。
 IMAGE_PATH = ROOTDIR
@@ -471,7 +542,6 @@ def is_parallel() -> bool:
     """
     if worker_id():
         return True
-    import sys
 
     for index, arg in enumerate(sys.argv):
         if arg in ("-n", "--numprocesses"):

@@ -322,3 +322,32 @@ def test_install_record_skips_encoder_when_present(tmp_path, monkeypatch):
 
     assert cli._install_record() == 0
     assert calls == []
+
+
+def test_cli_importable_without_pytest_or_allure():
+    """回归：CLI 不能在导入阶段拉起 pytest/allure
+
+    全新环境只装框架依赖（pyproject 的 dependencies 里没有 pytest），
+    若 cli 的导入链经过 tools.py（顶层 import pytest/allure），`just-go -h`
+    会直接 ModuleNotFoundError。这里用子进程隔离，屏蔽这些模块后导入 cli。
+    """
+    import subprocess
+
+    code = (
+        "import sys\n"
+        "class Block:\n"
+        "    def find_spec(self, fullname, path=None, target=None):\n"
+        "        if fullname.split('.')[0] in {'pytest','_pytest','allure','allure_commons'}:\n"
+        "            raise ModuleNotFoundError(fullname, name=fullname)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, Block())\n"
+        "import just_go.cli as cli\n"
+        "cli.build_parser()\n"
+        "print('ok')\n"
+    )
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, capture_output=True, text=True
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip().endswith("ok")
