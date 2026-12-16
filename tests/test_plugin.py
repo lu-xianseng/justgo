@@ -612,3 +612,110 @@ class TestParseAttachOn:
         from just_go._internal.plugin import _parse_attach_on
 
         assert _parse_attach_on(None) is True
+
+
+class TestPlaywrightFFmpegPrecheck:
+    """page 模式录屏的编码器预检：缺失时必须在注入 record_video_dir 之前拦下"""
+
+    def _enable(self, monkeypatch):
+        import just_go._internal.plugin as plugin
+
+        monkeypatch.setattr(plugin, "enable_record", True)
+        monkeypatch.setattr(plugin, "record_mode", "page")
+
+    def test_missing_encoder_raises_with_install_command(self, monkeypatch, tmp_path):
+        from just_go._internal.errors import SoftwareNotInstallError
+        import just_go._internal.plugin as plugin
+
+        self._enable(monkeypatch)
+        monkeypatch.setattr(plugin, "playwright_ffmpeg_path", lambda: "")
+        monkeypatch.setattr(plugin, "playwright_record_install_hint", lambda: "`X -m playwright install ffmpeg`")
+        monkeypatch.setattr(plugin, "TEMP_PATH", str(tmp_path))
+        setup = {"context": {}}
+
+        with pytest.raises(SoftwareNotInstallError, match="playwright install ffmpeg"):
+            plugin._start_page_record(setup)
+        # 关键：参数没被注入，Playwright 不会在每条用例的 new_page() 时才报错
+        assert "record_video_dir" not in setup["context"]
+
+    def test_encoder_present_injects_record_params(self, monkeypatch, tmp_path):
+        import just_go._internal.plugin as plugin
+
+        self._enable(monkeypatch)
+        monkeypatch.setattr(plugin, "playwright_ffmpeg_path", lambda: "/fake/ffmpeg")
+        monkeypatch.setattr(plugin, "TEMP_PATH", str(tmp_path))
+        monkeypatch.setattr(plugin, "worker_temp_dir", lambda p: str(tmp_path))
+        setup = {"context": {}}
+
+        recorder = plugin._start_page_record(setup)
+        assert recorder is not None
+        assert "record_video_dir" in setup["context"]
+
+    def test_record_disabled_skips_precheck(self, monkeypatch):
+        import just_go._internal.plugin as plugin
+
+        monkeypatch.setattr(plugin, "enable_record", False)
+        monkeypatch.setattr(plugin, "playwright_ffmpeg_path", lambda: "")
+        setup = {"context": {}}
+        assert plugin._start_page_record(setup) is None
+        assert setup["context"] == {}
+
+    def test_desktop_mode_skips_precheck(self, monkeypatch):
+        """desktop 模式用的是系统 ffmpeg，不该被 Playwright 编码器拦下"""
+        import just_go._internal.plugin as plugin
+
+        monkeypatch.setattr(plugin, "enable_record", True)
+        monkeypatch.setattr(plugin, "record_mode", "desktop")
+        monkeypatch.setattr(plugin, "playwright_ffmpeg_path", lambda: "")
+        setup = {"context": {}}
+        assert plugin._start_page_record(setup) is None
+
+
+class TestSessionCleanup:
+    """启动阶段失败也必须停掉 driver，否则后续用例集体误报 asyncio loop"""
+
+    def test_sync_startup_failure_stops_driver(self, monkeypatch):
+        import just_go._internal.plugin as plugin
+
+        calls = []
+
+        class FakeDriver:
+            def stop(self):
+                calls.append("driver.stop")
+
+        class FakeBrowser:
+            def close(self):
+                calls.append("browser.close")
+
+        plugin._close_sync_session(FakeDriver(), FakeBrowser(), None, False, None, None)
+        assert "browser.close" in calls
+        assert calls[-1] == "driver.stop"
+
+    def test_sync_cleanup_tolerates_close_errors(self):
+        import just_go._internal.plugin as plugin
+
+        class Boom:
+            def close(self):
+                raise RuntimeError("already closed")
+
+            def stop(self):
+                raise RuntimeError("already stopped")
+
+        # 收尾里的异常不能盖掉原始失败（否则 --reruns 时真实原因又被替换）
+        plugin._close_sync_session(Boom(), Boom(), Boom(), False, None, None)
+
+    def test_async_startup_failure_stops_driver_and_closes_loop(self):
+        import asyncio
+
+        import just_go._internal.plugin as plugin
+
+        calls = []
+
+        class FakeDriver:
+            def stop(self):
+                calls.append("driver.stop")
+
+        loop = asyncio.new_event_loop()
+        plugin._close_async_session(loop, FakeDriver(), None, None, False, None, None)
+        assert calls == ["driver.stop"]
+        assert loop.is_closed()

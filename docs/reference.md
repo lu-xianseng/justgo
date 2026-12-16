@@ -28,7 +28,7 @@
 
 | 命令 | 作用 |
 | --- | --- |
-| `just-go install [playwright\|allure\|ffmpeg\|all]` | 安装系统级工具（默认 `all`，依次装 playwright / allure / ffmpeg） |
+| `just-go install [playwright\|allure\|record\|all]` | 安装系统级工具（默认 `all`，依次装 playwright / allure / record）。录屏依赖只有 `record` 一个入口 |
 | `just-go init <目录[类型]>` | 新建测试项目骨架，类型 `gui` / `api` / `all`（默认 `gui`），如 `just-go init "demo[all]"` |
 | `just-go add <名称> <路径>` | 注册测试项目（目录须已存在） |
 | `just-go list` | 列出已注册项目，路径失效会标 `!!` |
@@ -46,10 +46,20 @@
 | --- | --- | --- |
 | `playwright` | `playwright install chromium` + `playwright install ffmpeg`（后者是 page 模式录屏的编码器，失败只影响录屏，不影响浏览器） | Playwright 默认位置（`%LOCALAPPDATA%\ms-playwright` 或 `~/.cache/ms-playwright`） |
 | `allure` | 下载指定版本（默认 `2.30.0`）；缺 Java 时尝试自动安装（Windows 用 winget 装 Temurin JDK，Linux 用 apt 装 OpenJDK 17） | `~/.just-go/allure/<版本>/` |
-| `ffmpeg` | 从 PyPI 的 `imageio-ffmpeg` wheel 里取出二进制；已有系统 ffmpeg 时直接复用 | `~/.just-go/ffmpeg/` |
+| `record` | 一次装齐**两种录屏**的依赖：`playwright install ffmpeg`（page 模式）+ 桌面 ffmpeg（`imageio-ffmpeg`，desktop 模式）。幂等，已就绪的跳过 | 前者在 Playwright 默认位置，后者在 `~/.just-go/ffmpeg/` |
 
-`just-go install allure 2.29.0` 可指定 allure 版本；`ffmpeg` 同理可指定 `imageio-ffmpeg` 版本。
-三种工具都装到用户目录，与项目虚拟环境解耦，换项目不用重装。
+`just-go install allure 2.29.0` 可指定 allure 版本；`record <版本>` 可指定 `imageio-ffmpeg`
+版本。`all` 依次装 playwright / allure / record。
+
+> **录屏只有一条命令：`just-go install record`。**
+> `page` 模式和 `desktop` 模式的 ffmpeg **不是同一份**——`page` 由 Playwright 自己调用它
+> 自带的编码器（`ms-playwright/ffmpeg-<revision>/`），`desktop` 用 `~/.just-go/ffmpeg`。
+> 早先它们分成两个组件，只装其中一个时对应的录屏模式依然不可用，很难察觉；现在合并成
+> `record`，一次装齐。
+>
+> 这个编码器由**跑测试的那个解释器**的 Playwright 版本决定 revision。在项目目录下执行
+> `just-go install record` 时，`page` 那份会自动用项目虚拟环境的解释器安装；也可以手动
+> `pipenv run python -m playwright install ffmpeg`。桌面 ffmpeg 是用户级共享目录，与解释器无关。
 
 ### `just-go run`
 
@@ -147,8 +157,12 @@ if _worker:
 
 | `config.record.mode` | 录制方式 | 内容范围 | 并行 | 依赖 |
 | --- | --- | --- | --- | --- |
-| `page`（默认） | Playwright 在 `new_context` 上开 `record_video_dir` | 页面内容 | ✅ 安全 | Playwright 自带 ffmpeg 编码器 |
-| `desktop` | ffmpeg 抓整个桌面 | 整屏（含浏览器边框、系统弹窗） | ❌ 仅单进程 | `just-go install ffmpeg` |
+| `page`（默认） | Playwright 在 `new_context` 上开 `record_video_dir` | 页面内容 | ✅ 安全 | Playwright 自带 ffmpeg 编码器（`just-go install record`） |
+| `desktop` | ffmpeg 抓整个桌面 | 整屏（含浏览器边框、系统弹窗） | ❌ 仅单进程 | 桌面 ffmpeg（`just-go install record`） |
+
+两种依赖互不通用，`just-go install record` 一次装齐。
+`page` 模式的编码器缺失时会在**开跑前**直接报错（`SoftwareNotInstallError`），不会让用例
+逐条挂在 setup 阶段。
 
 `page` 模式下**每个标签页 / 每个弹窗各录一段**：`target=_blank` 链接、`window.open`、
 `context.new_page()` 都覆盖。多段视频在报告里分别命名为 `Test Record`、`Test Record (page 2)`…
@@ -460,7 +474,8 @@ demo/
 - **Python** 3.10+
 - **平台** Windows / Linux（desktop 录屏在 Linux 需 X11）
 - **浏览器 / Allure / ffmpeg** 由 `just-go install` 管到用户目录（`~/.just-go`），
-  与虚拟环境解耦，所有项目共用
+  与虚拟环境解耦，所有项目共用。注意 page 模式录屏的 Playwright 编码器装在各机器的
+  `ms-playwright/ffmpeg-<revision>/`（不进项目依赖），**换一台机器要重新 `just-go install record`**
 - **Allure 报告**需要 Java；`just-go install allure` 会尝试自动装 JDK
   （Windows 走 winget 装 Temurin JDK，Linux 走 apt 装 OpenJDK 17），失败时给出手动指引
 - **图像识别**为可选依赖：`pipenv install "just-go[image]"`
@@ -472,7 +487,7 @@ demo/
 | --- | --- | --- |
 | 框架本体 | `just-go` 及其运行依赖：playwright、pytest、loguru、allure-python-commons、requests、faker、pipenv | `pip install just-go` |
 | 测试项目 | 项目自己的第三方包 + `pytest-xdist` 等 | 项目 `Pipfile`，由 `just-go init` 生成并安装 |
-| 系统工具 | Chromium、allure、ffmpeg | `just-go install`，装到 `~/.just-go` |
+| 系统工具 | Chromium、allure、桌面录屏 ffmpeg、Playwright 录屏编码器 | `just-go install`；前三个装到 `~/.just-go`，最后一项装到 `ms-playwright/` |
 
 ### 找图与整图比对
 
@@ -538,9 +553,22 @@ teardown 报错都会附，只有真正 passed 的跳过。改 `always` 后每�
 
 **录屏没有产出？**
 先确认 `config.record.mode`：
-- `page`：不需要系统 ffmpeg，需要 Playwright 自带编码器——`just-go install playwright`
-  会顺带执行 `playwright install ffmpeg`。报 `Video rendering requires ffmpeg binary` 就是缺它。
-- `desktop`：`just-go install ffmpeg`（装到 `~/.just-go/ffmpeg` 后立即识别，无需重开终端）。
+- `page`：不需要系统 ffmpeg，需要 Playwright 自带编码器。0.4.2 起缺失时会在开跑前直接报
+  `SoftwareNotInstallError` 并给出安装命令；修复走 `just-go install record`。
+  旧版本没有预检，会在每条用例的 `new_page()` 报 `Video rendering requires ffmpeg binary`。
+- `desktop`：`just-go install record`（桌面 ffmpeg 装到 `~/.just-go/ffmpeg` 后立即识别，无需重开终端）。
+
+**换机器后出现 `Video rendering requires ffmpeg binary`？**
+page 模式的编码器是按机器装的（在 `ms-playwright/ffmpeg-<revision>/` 下），不进项目依赖，
+新机器上不会自动就有。补装：
+
+```bash
+just-go install record                                    # 推荐
+# 或只装 page 模式需要的那一份（必须用跑测试的解释器）
+pipenv run python -m playwright install ffmpeg
+```
+
+只临时看结果、不要录屏，可以加 `--record=no` 或去掉 `pytest.ini` 里的 `--record=yes`。
 
 **日志出现「ffmpeg 在录制期间已自行退出」？**
 ffmpeg 还没等到 `stop()` 就先退出了（被系统结束、抓屏设备被占用等），该条用例录屏不完整；
@@ -554,7 +582,9 @@ ffmpeg 还没等到 `stop()` 就先退出了（被系统结束、抓屏设备被
 **浏览器起不来 / Playwright 报错？**
 `just-go install playwright`；配了 `framework.browser_path` 时确认该路径存在。
 报 `Playwright Sync API inside the asyncio loop` 说明有插件或 `sitecustomize` 提前起了事件循环，
-框架会在日志里打印检测到的 loop 与活动任务。
+框架会在日志里打印检测到的 loop 与活动任务。**0.4.2 起**，浏览器启动阶段自身失败（launch /
+new_context / new_page 抛异常）也会被彻底收尾，不再把 driver 的事件循环留给下一条用例——
+所以现在整批用例会稳定报同一个真实原因，而不是第一条报根因、后面全变成 asyncio loop 错误。
 
 **`--env prod` 报「被测地址为空」？**
 `setup_env()` 里该环境的值是空字符串，填上地址或只用已配置的环境。

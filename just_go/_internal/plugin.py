@@ -17,7 +17,7 @@ import allure
 import pytest
 from _pytest.python import Function
 
-from just_go._internal.errors import ConfigError
+from just_go._internal.errors import ConfigError, SoftwareNotInstallError
 from just_go._internal.logger import custom_logger, logger, set_case_label
 from just_go._internal.parse_tag import ParseTag  # 显式导入，确保使用 tag/ 目录限定的新版 ParseTag
 from just_go._internal.settings import (
@@ -31,7 +31,13 @@ from just_go._internal.settings import (
     worker_temp_dir,
 )
 from just_go._internal.settings import config as settings_config
-from just_go._internal.tools import PageRecorder, generate_report, record
+from just_go._internal.tools import (
+    PageRecorder,
+    generate_report,
+    playwright_ffmpeg_path,
+    playwright_record_install_hint,
+    record,
+)
 from just_go.config import apply_env
 
 parse_tag = ParseTag()
@@ -720,11 +726,17 @@ def _cleanup_video_dir(recorder: PageRecorder | None) -> None:
 def _start_page_record(page_setup: dict) -> PageRecorder | None:
     """按配置把 Playwright 页面录制参数注入 context，并返回录制器。
 
-    page 模式只是往 new_context 里塞 record_video_dir（不需要 ffmpeg 进程，
-    失败也不该让用例起不来）；desktop 模式返回 None，由调用方走 ffmpeg。
+    page 模式只是往 new_context 里塞 record_video_dir（不需要 ffmpeg 进程）；
+    desktop 模式返回 None，由调用方走 ffmpeg。
+
+    编码器缺失必须在**注入参数之前**拦下：一旦把 record_video_dir 交给
+    new_context，Playwright 会在每条用例 `context.new_page()` 时才报
+    "Video rendering requires ffmpeg binary"，用例全挂在 setup 阶段；而首次失败
+    又会连累后续用例报成 "Sync API inside the asyncio loop"，真实原因被彻底盖住。
     """
     if not enable_record or record_mode != "page":
         return None
+    _require_playwright_ffmpeg()
     out_dir = _record_dir_for_worker()
     os.makedirs(out_dir, exist_ok=True)
     try:
@@ -735,6 +747,20 @@ def _start_page_record(page_setup: dict) -> PageRecorder | None:
     recorder = PageRecorder(out_dir, size)
     page_setup["context"].update(recorder.context_kwargs())
     return recorder
+
+
+def _require_playwright_ffmpeg() -> None:
+    """page 模式录屏的编码器预检：缺失时直接报错，并给出可执行的修复命令"""
+    if playwright_ffmpeg_path():
+        return
+    raise SoftwareNotInstallError(
+        "playwright 录屏编码器（ffmpeg）",
+        "page 模式录屏需要 Playwright 自带的 ffmpeg。安装："
+        "`just-go install record`（两种录屏依赖一起装）；"
+        "或只补这一份："
+        f"{playwright_record_install_hint()}；"
+        "只想先跑用例可加 `--record=no`",
+    )
 
 
 def _page_record_done(recorder: PageRecorder | None, item, resolve=None) -> None:
@@ -787,40 +813,17 @@ def _sync_page_lifecycle(page_setup: dict, request=None):
         # 只覆盖“启动浏览器”这一段。旧实现的 except 包住了 yield，把用例自身的
         # 失败也记成“Playwright 同步浏览器会话异常”，日志与报告里全是误诊信息。
         logger.exception("Playwright 同步浏览器会话启动失败")
+        # 启动失败也必须把已经建起来的 driver/browser 关掉：否则事件循环被留在
+        # running 状态，后面每条用例都会改报 asyncio loop 错误，把真实原因盖掉。
+        _close_sync_session(driver, browser, context, recording, page_recorder, None)
         raise
     try:
         yield _page
     finally:
-        # 用例成功/失败/中断都会走到这里：停录屏 + 关闭上下文/浏览器/driver。
-        # 旧实现把 record.stop() 放在 yield 之后，用例一抛异常整段就被跳过，
-        # 导致 ffmpeg 进程残留、录制文件不封口。
-        if recording:
-            try:
-                record.stop()
-            except Exception as exc:
-                logger.warning(f"停止录屏失败：{exc}")
-        # 任何退出路径都必须关闭资源，否则 start() 建的事件循环会留在 running
-        # 状态，后续用例全部报 "Playwright Sync API inside the asyncio loop"。
-        if context is not None:
-            try:
-                context.close()
-            except Exception:
-                pass
-        # 页面录制要在 context 关闭（文件落盘）之后、driver.stop() 之前取：
-        # driver 一停，video.path() 会报 "Event loop is closed"
-        _page_record_done(page_recorder, request.node if request else None)
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception:
-                pass
-        if driver is not None:
-            try:
-                driver.stop()
-            except Exception:
-                pass
-        if recording:
-            _attach_desktop_record(request.node if request else None)
+        _close_sync_session(
+            driver, browser, context, recording, page_recorder,
+            request.node if request else None,
+        )
 
 
 def _async_page_lifecycle(request, page_setup: dict):
@@ -861,42 +864,84 @@ def _async_page_lifecycle(request, page_setup: dict):
     except Exception:
         # 同同步版：只覆盖启动阶段，用例自身失败不再被误记成 Playwright 会话异常
         logger.exception("Playwright 异步浏览器会话启动失败")
+        # 同同步版：启动失败要把 driver/loop 收拾干净，避免污染后续用例
+        _close_async_session(loop, driver, browser, context, recording, page_recorder, None)
         raise
     try:
         yield _page
     finally:
-        if recording:
-            try:
-                record.stop()
-            except Exception as exc:
-                logger.warning(f"停止录屏失败：{exc}")
-        if context is not None:
-            try:
-                loop.run_until_complete(context.close())
-            except Exception:
-                pass
-        # 异步 API 的 video.path() 是协程，必须在 loop 关闭前、driver 停止前解析
-        _page_record_done(
-            page_recorder,
-            request.node,
-            resolve=lambda video: loop.run_until_complete(video.path()),
-        )
-        if browser is not None:
-            try:
-                loop.run_until_complete(browser.close())
-            except Exception:
-                pass
-        if driver is not None:
-            try:
-                loop.run_until_complete(driver.stop())
-            except Exception:
-                pass
-        if recording:
-            _attach_desktop_record(request.node)
+        _close_async_session(loop, driver, browser, context, recording, page_recorder, request.node)
+
+
+def _close_sync_session(driver, browser, context, recording, page_recorder, item) -> None:
+    """同步会话的统一收尾：停录屏 → 关上下文 → 取录制文件 → 关浏览器 → 停 driver。
+
+    启动阶段失败（launch/new_context/new_page 抛异常）与用例结束都走这里，
+    保证 driver 一定被 stop()。这一点很关键：driver 一旦泄漏，它建的事件循环
+    会留在 running 状态，**后续每条用例**都会报
+    "Playwright Sync API inside the asyncio loop"，把首次失败的真实原因彻底盖住。
+    """
+    if recording:
         try:
-            loop.close()
+            record.stop()
+        except Exception as exc:
+            logger.warning(f"停止录屏失败：{exc}")
+    if context is not None:
+        try:
+            context.close()
         except Exception:
             pass
+    # 页面录制要在 context 关闭（文件落盘）之后、driver.stop() 之前取：
+    # driver 一停，video.path() 会报 "Event loop is closed"
+    _page_record_done(page_recorder, item)
+    if browser is not None:
+        try:
+            browser.close()
+        except Exception:
+            pass
+    if driver is not None:
+        try:
+            driver.stop()
+        except Exception:
+            pass
+    if recording:
+        _attach_desktop_record(item)
+
+
+def _close_async_session(loop, driver, browser, context, recording, page_recorder, item) -> None:
+    """异步会话的统一收尾（顺序与同步版一致，全部在 loop 内完成后再关 loop）"""
+    if recording:
+        try:
+            record.stop()
+        except Exception as exc:
+            logger.warning(f"停止录屏失败：{exc}")
+    if context is not None:
+        try:
+            loop.run_until_complete(context.close())
+        except Exception:
+            pass
+    # 异步 API 的 video.path() 是协程，必须在 loop 关闭前、driver 停止前解析
+    _page_record_done(
+        page_recorder,
+        item,
+        resolve=lambda video: loop.run_until_complete(video.path()),
+    )
+    if browser is not None:
+        try:
+            loop.run_until_complete(browser.close())
+        except Exception:
+            pass
+    if driver is not None:
+        try:
+            loop.run_until_complete(driver.stop())
+        except Exception:
+            pass
+    if recording:
+        _attach_desktop_record(item)
+    try:
+        loop.close()
+    except Exception:
+        pass
 
 
 @pytest.fixture

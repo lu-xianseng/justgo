@@ -4,6 +4,8 @@ import os
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from just_go import cli  # noqa: E402
@@ -14,6 +16,14 @@ class FakeResult:
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
+
+
+class _Args:
+    """构造 cmd_install 需要的参数对象"""
+
+    def __init__(self, component, version=None):
+        self.component = component
+        self.version = version
 
 
 def _mk_project(tmp_path, with_pipfile=True):
@@ -196,3 +206,119 @@ def test_template_cases_do_not_share_file_name_rule():
             assert stem == method or stem.startswith(method + "_") or method in stem, (
                 f"{rel}: 方法 {method} 与文件名 {stem} 不匹配"
             )
+
+
+def test_install_record_installs_both_encoders(monkeypatch):
+    """install record：page 模式装 Playwright 编码器，desktop 模式装桌面 ffmpeg"""
+    from just_go import cli
+
+    calls = []
+    monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    monkeypatch.delenv("JUSTGO_SKIP_PROJECT_VENV", raising=False)
+    monkeypatch.setattr(cli, "_project_venv_path", lambda root: None)
+    monkeypatch.setattr(cli, "playwright_ffmpeg_path", lambda: "")
+    monkeypatch.setattr(cli.subprocess, "call", lambda cmd, *a, **k: calls.append(cmd) or 0)
+    monkeypatch.setattr(cli, "_install_ffmpeg", lambda version=None: calls.append("desktop") or 0)
+    monkeypatch.setattr(cli, "FFMPEG_PATH", "/fake/ffmpeg")
+
+    assert cli._install_record() == 0
+    assert calls[0][1:] == ["-m", "playwright", "install", "ffmpeg"]
+    assert "desktop" in calls
+
+
+def test_install_record_idempotent_when_encoder_present(monkeypatch, tmp_path):
+    """编码器已在时不重复调用 playwright install（避免每次都联网）"""
+    from just_go import cli
+
+    calls = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "playwright_ffmpeg_path", lambda: "/fake/ffmpeg-win64.exe")
+    monkeypatch.setattr(cli.subprocess, "call", lambda cmd, *a, **k: calls.append(cmd) or 0)
+    monkeypatch.setattr(cli, "_install_ffmpeg", lambda version=None: 0)
+    monkeypatch.setattr(cli, "FFMPEG_PATH", "/fake/ffmpeg")
+
+    assert cli._install_record() == 0
+    assert calls == []
+
+
+def test_install_component_choices_are_playwright_allure_record_all():
+    """install 组件只有 playwright / allure / record / all（ffmpeg 已合并进 record）"""
+    from just_go import cli
+
+    parser = cli.build_parser()
+    assert parser.parse_args(["install", "record"]).component == "record"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["install", "ffmpeg"])
+
+
+def test_install_ffmpeg_points_to_record(capsys):
+    """旧命令 `install ffmpeg` 要直接告知改用 record，而不是甩 invalid choice"""
+    from just_go import cli
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", "ffmpeg"])
+    msg = str(exc.value)
+    assert "install record" in msg
+    assert "已合并" in msg
+
+
+def test_install_record_via_main(monkeypatch, tmp_path):
+    """`install record` 经 main 走通（确保迁移提示没误伤正常命令）"""
+    from just_go import cli
+
+    called = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_install_record", lambda version=None: called.append(version) or 0)
+    assert cli.main(["install", "record"]) == 0
+    assert called == [None]
+
+
+def test_install_all_includes_record_once(monkeypatch, tmp_path):
+    """all 里录屏只出现一次（之前 ffmpeg + record 会装两遍）"""
+    from just_go import cli
+
+    seen = []
+    monkeypatch.setattr(cli, "_install_playwright", lambda: 0)
+    monkeypatch.setattr(cli, "_install_allure", lambda version=None: 0)
+    monkeypatch.setattr(cli, "_install_record", lambda version=None: seen.append("record") or 0)
+
+    assert cli.cmd_install(_Args(component="all", version=None)) == 0
+    assert seen == ["record"]
+
+
+def test_install_record_routes_encoder_to_project_venv(tmp_path, monkeypatch):
+    """项目有独立虚拟环境时，编码器要用项目解释器装（revision 才对得上）"""
+    from just_go import cli
+
+    proj = _mk_project(tmp_path)
+    venv = tmp_path / "venvs" / "demo"
+    venv.mkdir(parents=True)
+    monkeypatch.chdir(proj)
+    monkeypatch.delenv("JUSTGO_SKIP_PROJECT_VENV", raising=False)
+
+    calls = []
+    monkeypatch.setattr(cli, "playwright_ffmpeg_path", lambda: "")
+    monkeypatch.setattr(cli, "_project_venv_path", lambda root: str(venv))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "pipenv")
+    monkeypatch.setattr(cli.subprocess, "call", lambda cmd, *a, **k: calls.append(cmd) or 0)
+    monkeypatch.setattr(cli, "_install_ffmpeg", lambda version=None: 0)
+    monkeypatch.setattr(cli, "FFMPEG_PATH", "/fake/ffmpeg")
+
+    assert cli._install_record() == 0
+    assert calls[0][:2] == ["pipenv", "run"]
+    assert calls[0][-3:] == ["playwright", "install", "ffmpeg"]
+
+
+def test_install_record_skips_encoder_when_present(tmp_path, monkeypatch):
+    """编码器已在时不重复下载，也不需要路由"""
+    from just_go import cli
+
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    monkeypatch.setattr(cli, "playwright_ffmpeg_path", lambda: "/fake/ffmpeg-win64.exe")
+    monkeypatch.setattr(cli.subprocess, "call", lambda cmd, *a, **k: calls.append(cmd) or 0)
+    monkeypatch.setattr(cli, "_install_ffmpeg", lambda version=None: 0)
+    monkeypatch.setattr(cli, "FFMPEG_PATH", "/fake/ffmpeg")
+
+    assert cli._install_record() == 0
+    assert calls == []

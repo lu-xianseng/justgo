@@ -67,7 +67,7 @@ INFO | [2346] - 接口 GET /admin-api/task/page -> 200 (71ms)
 
 ```bash
 pip install just-go
-just-go install                 # 装 Chromium + Allure + ffmpeg（缺 Java 时会尝试自动装）
+just-go install                 # 装 Chromium + Allure + 两种录屏依赖（缺 Java 时会尝试自动装）
 just-go init "demo"             # 生成项目骨架，并自动创建独立虚拟环境
 ```
 
@@ -326,14 +326,26 @@ viewport = 1920x1080
 - 每个标签页、每个弹窗**各录一段**（`target=_blank`、`window.open`、`context.new_page()` 都覆盖）
 - 失败用例的多段视频以 `Test Record` / `Test Record (page 2)` 分别附进报告
 - 不依赖系统 ffmpeg，并行安全
+- 依赖 **Playwright 自带的 ffmpeg**，缺失时会在开跑前直接报错并给出安装命令，
+  不会让每条用例都在 setup 阶段挂掉
 - 录的是页面内容，不含浏览器边框与系统级弹窗
 
 需要看整个桌面（浏览器边框、系统弹窗）时切到桌面模式，仅限单进程：
 
 ```ini
 [record]
-mode = desktop       ; ffmpeg 抓整屏，需 just-go install ffmpeg
+mode = desktop       ; ffmpeg 抓整屏，需 just-go install record
 ```
+
+**录屏依赖一条命令装齐**（`page` 与 `desktop` 用的是两份不同的 ffmpeg，分开装最容易
+「以为装好了其实没录上」，所以合并成一个组件；幂等，已就绪的不重复下载）：
+
+```bash
+just-go install record
+```
+
+在项目目录下执行时，`page` 那份会用项目虚拟环境的解释器安装，保证 revision 与
+跑测试的 Playwright 版本一致。`just-go install`（装全部）也会包含这一步。
 
 附件时机（两种模式通用）：
 

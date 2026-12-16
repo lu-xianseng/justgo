@@ -3,6 +3,48 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 版本号递增规则：修复 `x.y.patch+1`，新功能 `x.minor+1`，不兼容变更 `major+1`。
 
+## [0.4.2] - 2026-12-16
+
+### 新增
+- **`just-go install record`**：录屏依赖现在只有这一个入口，一条命令装齐两种录屏方式的
+  依赖——Playwright 自带的 ffmpeg（`page` 模式）与桌面 ffmpeg（`desktop` 模式）。
+  幂等，已就绪的不重复下载。在项目目录下执行时，编码器会用**项目虚拟环境**的解释器安装，
+  保证 revision 与跑测试的 Playwright 版本一致（用别的解释器装，测试进程依然找不到）。
+- **page 模式录屏的编码器预检**：开跑前检查 Playwright 自带 ffmpeg 是否存在，
+  缺失时立刻抛 `SoftwareNotInstallError`，并给出可直接复制的安装命令
+  （`just-go install record`，或只补那一份 `<当前解释器> -m playwright install ffmpeg`）。
+
+### 修复
+- **「本机能跑、换台机器就报错」**：`page` 模式录屏依赖 Playwright 自带的 ffmpeg
+  （`ms-playwright/ffmpeg-<revision>/`），它按机器安装、不进项目依赖，新机器上不会
+  自动就有。此前没有预检，表现为每条用例在 `context.new_page()` 时才报
+  `Video rendering requires ffmpeg binary`。现在提前拦下，报错直接指向修复命令。
+- **启动阶段失败导致整批用例误诊**：`_sync_page_lifecycle` / `_async_page_lifecycle`
+  只在 `yield` 之后的 `finally` 里 `driver.stop()`，`launch` / `new_context` /
+  `new_page` 抛异常时走的是 `except` 分支，driver 没被关掉，它建的事件循环留在
+  running 状态，于是**之后每条用例**都改报
+  `Playwright Sync API inside the asyncio loop`，首次失败的真实原因被彻底盖住
+  （配合 `--reruns` 更明显）。现在两条路径共用同一套收尾逻辑
+  （`_close_sync_session` / `_close_async_session`），启动失败也会关干净 driver/loop。
+  效果：整批用例稳定报同一个真实原因，不再出现「第一条报根因、后面全是 loop 错误」。
+
+### 变更
+- **`ffmpeg` 组件移除，录屏依赖只剩 `install record`**：原先 `ffmpeg`（只装桌面那份）与
+  `record` 两个组件并存，只装其中一个时另一种录屏模式依然不可用，很容易「以为装好了
+  其实没录上」。现在 `record` 一次装齐两种依赖，`install ffmpeg` 不再接受（会报参数错误，
+  提示改用 `record`），`all` 依次装 playwright / allure / record。
+- `_install_playwright` 与 `install record` 共用同一段编码器安装逻辑，避免两处漂移。
+
+### 测试
+- 新增 20 项：编码器探测（Windows/Linux 布局、多 revision 取最新、只有浏览器时不误判）、
+  预检（缺失报错且**不注入** `record_video_dir`、已存在时正常注入、`--record=no` 与
+  `desktop` 模式不触发预检）、启动失败收尾（同步/异步都 stop driver、收尾异常不掩盖原始失败）、
+  `install record` 的幂等与项目虚拟环境路由、`all` 里录屏只执行一次、
+  组件选择器（`ffmpeg` 已不被接受）。
+- 端到端复现与验证：缺编码器的机器上，3 条用例全部报同一条 `SoftwareNotInstallError`
+  （修复前是第 1 条报 ffmpeg、第 2/3 条报 asyncio loop）；`install record` 后录屏恢复，
+  失败用例的视频重新出现在报告里。
+
 ## [0.4.1] - 2026-12-09
 
 ### 新增

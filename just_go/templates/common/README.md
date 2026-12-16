@@ -44,7 +44,7 @@ pytest
 | 被测系统地址 | conftest.py 的 setup_env() | 必改，填入 dev/test/prod 环境地址 |
 | 用例链接前缀 | conftest.py 的 `setup_env(..., case_base_url=...)` | 可选，填入测试管理平台链接前缀 |
 | 录屏开关 | pytest.ini 的 --record | 默认开；删掉该行即关闭 |
-| 录屏方式 | 框架内置 | 统一使用系统 ffmpeg 桌面录屏（Windows gdigrab / Linux x11grab），产出 mp4 附到报告；需已安装 ffmpeg（`just-go install ffmpeg`） |
+| 录屏方式 | 框架内置 | 默认 Playwright 页面录制（每个标签页/弹窗各一段，并行安全）；可切 `config.record.mode = desktop` 用 ffmpeg 录整屏。两种依赖都用 `just-go install record` 装 |
 | 失败重试 | pytest.ini 的 --reruns | 默认失败重试 1 次；单用例可用 `@pytest.mark.flaky(reruns=3)` 覆盖，改 0 即关闭 |
 | 浏览器类型 | conftest.py 里 config.run.browser_type | chromium/firefox/webkit，默认 chromium |
 | 登录态复用 | conftest.py 里 config.run.storage_state | 登录用例保存 state 文件后跨用例复用，免重复登录 |

@@ -419,7 +419,7 @@ ALLURE_PATH = _resolve_allure_path()
 # 1) config.framework.ffmpeg_path 为绝对路径 → 直接使用；
 # 2) 为相对路径 → 基于框架根解析；
 # 3) 留空 → 自动查找：PATH 上的 ffmpeg 命令，其次用户目录 ~/.just-go/ffmpeg
-#    （just-go install ffmpeg 的共享安装位置，一次安装供所有项目与虚拟环境复用）。
+#    （just-go install record 的共享安装位置，一次安装供所有项目与虚拟环境复用）。
 #    都找不到时返回空串，录屏启动时抛出带安装指引的异常。
 def _resolve_ffmpeg_path() -> str:
     _configured = (getattr(config.framework, "ffmpeg_path", "") or "").strip()
@@ -437,7 +437,7 @@ def _resolve_ffmpeg_path() -> str:
     if found:
         return found
 
-    # 共享安装位置：just-go install ffmpeg 下载的二进制，所有项目通用
+    # 共享安装位置：just-go install record 下载的二进制，所有项目通用
     user_ffmpeg_dir = os.path.join(os.path.expanduser("~"), ".just-go", "ffmpeg")
     exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
     candidate = os.path.join(user_ffmpeg_dir, exe_name)

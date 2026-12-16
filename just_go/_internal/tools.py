@@ -6,6 +6,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from importlib.metadata import version
@@ -292,7 +293,7 @@ class Record:
         if self.__exe:
             return
         if not FFMPEG_PATH:
-            raise SoftwareNotInstallError("ffmpeg", "运行 `just-go install ffmpeg` 安装")
+            raise SoftwareNotInstallError("ffmpeg", "运行 `just-go install record` 安装")
         self.__exe = FFMPEG_PATH
 
     @property
@@ -442,6 +443,71 @@ record = Record()
 
 # Playwright 录制的原始文件是 webm（vp8），附件类型固定
 _VIDEO_ATTACHMENT_TYPE = allure.attachment_type.WEBM
+
+# Playwright 自带的 ffmpeg：与系统 ffmpeg / ~/.just-go/ffmpeg 完全是两份东西。
+# page 模式录屏由 Playwright 自己调用它编码，框架不直接执行，因此只能按
+# Playwright 的目录规则去探测，不能复用 FFMPEG_PATH。
+
+
+def _playwright_browsers_dir() -> str:
+    """Playwright 浏览器安装根目录。
+
+    与 Playwright 自身的解析规则保持一致：``PLAYWRIGHT_BROWSERS_PATH`` 非空且不为
+    "0" 时以它为准，否则用各平台默认位置。纯路径计算，不 import playwright。
+    """
+    override = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if override and override != "0":
+        return override
+    if os.name == "nt":
+        return os.path.join(os.environ.get("LOCALAPPDATA", ""), "ms-playwright")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Caches", "ms-playwright")
+    return os.path.join(os.path.expanduser("~"), ".cache", "ms-playwright")
+
+
+def playwright_ffmpeg_path() -> str:
+    """Playwright 自带的 ffmpeg 可执行文件路径（缺失返回空串）。
+
+    目录形如 ``<browsers>/ffmpeg-<revision><<platform>``，文件名与平台相关
+    （Windows ``ffmpeg-win64.exe``、Linux x64 ``ffmpeg-linux`` …）。不同
+    Playwright 版本的 revision 会变，所以按前缀匹配而不是写死目录名。
+    """
+    root = _playwright_browsers_dir()
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return ""
+    candidates = []
+    for entry in entries:
+        if not entry.startswith("ffmpeg-") or not os.path.isdir(os.path.join(root, entry)):
+            continue
+        folder = os.path.join(root, entry)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if name == "ffmpeg" or name.startswith("ffmpeg-"):
+                path = os.path.join(folder, name)
+                if os.path.isfile(path):
+                    candidates.append(path)
+    if not candidates:
+        return ""
+    # 多个版本并存时取 revision 最大的那个（Playwright 同样按版本新→旧探测）
+    def _revision(path: str) -> int:
+        m = re.search(r"ffmpeg-(\d+)", os.path.basename(os.path.dirname(path)))
+        return int(m.group(1)) if m else 0
+
+    return max(candidates, key=_revision)
+
+
+def playwright_record_install_hint() -> str:
+    """page 模式缺编码器时的提示语：给出与「当前解释器」匹配的安装命令
+
+    必须用跑测试的那个解释器执行，否则装到别的 Playwright 版本对应的 revision
+    目录，测试进程仍然找不到。
+    """
+    return f"`{sys.executable} -m playwright install ffmpeg`"
 
 
 class PageRecorder:

@@ -11,7 +11,7 @@ just-go 命令行入口。
     just-go list                         列出已注册项目
     just-go remove <名称>                取消注册
     just-go run <名称|路径> [pytest参数] 执行指定测试项目的自动化测试
-    just-go install [组件]               安装系统级工具（playwright/allure/ffmpeg）
+    just-go install [组件]               安装系统级工具（playwright/allure/record）
     just-go config [节]                  查看配置项及阶段（startup/runtime）
 
 """
@@ -26,8 +26,10 @@ import sys
 import tempfile
 import zipfile
 
+from just_go._internal.settings import FFMPEG_PATH
 from just_go._internal.settings import FRAMEWORK_ROOT as PACKAGE_ROOT
 from just_go._internal.settings import config
+from just_go._internal.tools import playwright_ffmpeg_path
 
 # settings.FRAMEWORK_ROOT 是 just_go 包目录（框架自带 configs/ 就在它下面）；
 # cli 还需要两类路径：
@@ -294,6 +296,24 @@ def cmd_shell(args) -> int:
 # Python 依赖由项目 Pipfile 自动安装，本命令不处理。
 # ---------------------------------------------------------------------------
 
+def _install_playwright_record() -> int:
+    """安装 Playwright 自带的 ffmpeg（page 模式录屏的编码器）
+
+    必须用**跑测试的那个解释器**执行：Playwright 按自身版本装对应 revision 的目录
+    （如 ffmpeg-1013），用别的解释器装出来的测试进程依然找不到。
+    `_install_record` 在项目目录下会改用项目虚拟环境的解释器，这里拿到的是已切换后的解释器。
+    """
+    cmd = [sys.executable, "-m", "playwright", "install", "ffmpeg"]
+    print(f"    {' '.join(cmd)}")
+    rc = subprocess.call(cmd)
+    if rc != 0:
+        print(f"    [失败] Playwright 录屏编码器安装未完成（退出码 {rc}），page 模式录屏将不可用")
+        return rc
+    path = playwright_ffmpeg_path()
+    print(f"    [OK] 录屏编码器：{path or '（未找到，请检查 PLAYWRIGHT_BROWSERS_PATH）'}")
+    return 0
+
+
 def _install_playwright() -> int:
     """安装 Playwright 浏览器（Chromium）与录制用的 ffmpeg 二进制"""
     print("==> 安装 Playwright 浏览器（Chromium）")
@@ -305,18 +325,60 @@ def _install_playwright() -> int:
         return rc
     # page 模式录屏由 Playwright 自己编码，用它的专用 ffmpeg（不是系统 ffmpeg）
     print("==> 安装 Playwright 录屏编码器（ffmpeg）")
-    record_cmd = [sys.executable, "-m", "playwright", "install", "ffmpeg"]
-    print(f"    {' '.join(record_cmd)}")
-    rc = subprocess.call(record_cmd)
+    rc = _install_playwright_record()
     if rc != 0:
         # 浏览器能用，只是 page 模式录屏不可用；桌面模式用的是系统 ffmpeg，不受影响
-        print(f"    [失败] 录屏编码器安装未完成（退出码 {rc}），page 模式录屏将不可用")
         return rc
     print(
         "    已安装到 "
         + ("%LOCALAPPDATA%\\ms-playwright" if os.name == "nt" else "~/.cache/ms-playwright")
         + "；版本与框架 playwright 库自动匹配"
     )
+    return 0
+
+
+def _install_record(version: str = None) -> int:
+    """安装**两种**录屏方式各自的依赖（幂等：已就绪的不重复下载）
+
+    - page（默认，Playwright 按页面录制）→ Playwright 自带 ffmpeg；
+    - desktop（ffmpeg 录整屏）→ 系统 ffmpeg 或 ~/.just-go/ffmpeg。
+
+    两者是**不同**的二进制，缺少任何一个，对应的录屏模式都不可用；只装一半最容易
+    造成「以为装好了其实没录上」，所以这里合并成一个组件一次装齐。
+    桌面 ffmpeg 的下载源版本可由 `version` 指定（imageio-ffmpeg 版本）。
+    """
+    project_root = os.getcwd()
+    venv = _project_venv_path(project_root)
+    pipenv = shutil.which("pipenv")
+    routed = bool(venv and pipenv) and not os.environ.get("JUSTGO_SKIP_PROJECT_VENV")
+
+    print("==> page 模式录屏：Playwright 自带 ffmpeg")
+    existing = playwright_ffmpeg_path()
+    if existing:
+        print(f"    [OK] 已就绪：{existing}")
+    elif not routed:
+        rc = _install_playwright_record()
+        if rc != 0:
+            return rc
+    else:
+        # revision 由解释器里那套 Playwright 的版本决定（1.66 → ffmpeg-1013），
+        # 用框架自己的解释器装出来的目录，测试进程依然找不到
+        print(f"    在项目虚拟环境中安装：{os.path.basename(venv)}")
+        cmd = [pipenv, "run", "python", "-m", "playwright", "install", "ffmpeg"]
+        print(f"    {' '.join(cmd)}")
+        rc = subprocess.call(cmd, cwd=project_root)
+        if rc != 0:
+            print(
+                "    [失败] Playwright 录屏编码器安装未完成（退出码 "
+                f"{rc}），page 模式录屏将不可用"
+            )
+            return rc
+
+    print("==> desktop 模式录屏：系统 ffmpeg")
+    # 与 settings 的解析顺序一致：PATH 上的优先，其次 ~/.just-go/ffmpeg
+    rc = _install_ffmpeg(version)
+    if not FFMPEG_PATH and not os.path.exists(_ffmpeg_target()):
+        return rc
     return 0
 
 
@@ -570,11 +632,12 @@ def cmd_install(args) -> int:
         "all": [
             ("playwright", _install_playwright),
             ("allure", lambda: _install_allure(version)),
-            ("ffmpeg", lambda: _install_ffmpeg(version)),
+            # 录屏两种依赖合并成一个组件：分开装正是「装错了却以为装好了」的根源
+            ("record", lambda: _install_record(version)),
         ],
         "playwright": [("playwright", _install_playwright)],
         "allure": [("allure", lambda: _install_allure(version))],
-        "ffmpeg": [("ffmpeg", lambda: _install_ffmpeg(version))],
+        "record": [("record", lambda: _install_record(version))],
     }
     for name, fn in steps[comp]:
         print(f"\n---------- 组件：{name} ----------")
@@ -801,15 +864,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument(
         "component",
         nargs="?",
-        choices=["playwright", "allure", "ffmpeg", "all"],
+        choices=["playwright", "allure", "record", "all"],
         default="all",
-        help="安装组件：playwright(浏览器)/allure(报告工具)/ffmpeg(桌面录屏编码器)/all(全部，默认)",
+        help="安装组件：playwright(浏览器)/allure(报告工具)/"
+        "record(两种录屏依赖：Playwright 编码器 + 桌面 ffmpeg)/all(全部，默认)",
     )
     p_install.add_argument(
         "version",
         nargs="?",
         default=None,
-        help="仅用于 allure：指定安装版本（如 2.30.0），默认安装锁定版本",
+        help="仅用于 allure / record：allure 指定安装版本（如 2.30.0）；"
+        "record 指定桌面 ffmpeg 的 imageio-ffmpeg 版本；默认都装锁定版本",
     )
     p_install.set_defaults(func=cmd_install)
 
@@ -845,6 +910,13 @@ def main(argv=None) -> int:
     if argv and argv[0] == "run":
         # 先提取 --output（run 专属选项），避免与透传参数混在一起
         pre_output, argv = _extract_output(argv)
+    if len(argv) >= 2 and argv[0] == "install" and argv[1] == "ffmpeg":
+        # 0.4.2 起 ffmpeg 组件并入 record（两种录屏依赖一起装）。旧脚本/笔记里还写着
+        # `install ffmpeg`，argparse 只会甩一句 invalid choice，看不出该改什么。
+        raise SystemExit(
+            "错误：`install ffmpeg` 已合并到 `install record`（一次装齐 page 与 desktop "
+            "两种录屏依赖）。请改用：just-go install record"
+        )
     parser = build_parser()
     args = parser.parse_args(argv)
     if pre_output is not None:
