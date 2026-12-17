@@ -78,9 +78,16 @@
 
 `-n` 与 `--parallel` 等价，`-n4`（无空格）也支持。`--parallel` 是 `run` 自己的选项，
 `-n` / `--numprocesses` / `--dist` 也可直接写在透传参数里，两种写法都能用。
+`-n` 属于 `run`；写进 `just-go shell <项目> -n 6` 会得到用法提示。
+
+**0.4.5 起**，`just-go run <项目>` 在任意目录执行都会正确读取**该项目的** `config.ini`
+（`run.parallel`、`window_size`、`viewport`、`record.*` 等全部项目级配置）。此前配置在
+导入时按当前工作目录固化，从别的目录运行时项目 config.ini 会被静默忽略，
+表现为「明明配了 `parallel` 却一直串行」。
 
 执行环境解析顺序：项目根有 `Pipfile` 且 `pipenv --venv` 可用 → 用项目独立虚拟环境
 （`pipenv run python -m pytest`）；否则用当前解释器。设 `JUSTGO_SKIP_PROJECT_VENV=1` 强制用当前环境。
+并行前的 xdist 检查用的是**实际执行 pytest 的解释器**，因此 CLI 与项目环境不同也不会误报。
 
 显式要求并行但项目没装 `pytest-xdist` 时，CLI 会直接提示安装命令，而不是让 pytest 报
 `unrecognized arguments: -n`。

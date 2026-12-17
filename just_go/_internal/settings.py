@@ -325,6 +325,52 @@ if PROJECT_CONFIG_PATH:
 config = ConfigWrapper(config_parser)
 
 
+def reload_config_for_project(project_root: str) -> str:
+    """按指定项目根重载配置，返回实际读到的项目 config.ini 路径（没有则为空串）。
+
+    为什么需要它：`just-go run <项目>` 可以在**任意目录**下执行，项目按注册表
+    解析；但本模块的 ROOTDIR / 全部配置都在 import 时按「当前工作目录」定下来了，
+    CLI 进程解析出真正的项目根时已经太晚——于是 `config.run.parallel` 等项读的是
+    框架默认值，项目 config.ini 里的设置被静默忽略（表现为「配了并行却串行」）。
+
+    这里只重建**配置对象内容**，不动 ROOTDIR / LOG_PATH 等模块级常量：
+    CLI 进程不使用产物路径（pytest 子进程会用 JUSTGO_PROJECT_ROOT 重新初始化），
+    改动那些常量反而会让 CLI 与本进程的实际用途脱节。
+
+    就地更新而不是换新对象：各模块都是用 `from ... import config` 绑定的，替换
+    模块级变量对已导入的引用无效，只有改同一个对象才能让所有使用方看到新值。
+    代码里已赋值（conftest）的项保留，不被文件覆盖。
+    """
+    global PROJECT_CONFIG_PATH
+
+    parser = ConfigParser()
+    parser.read(filenames=config_path, encoding="utf-8")
+    target = os.path.join(project_root, "config.ini")
+    loaded = target if os.path.isfile(target) else ""
+    if loaded:
+        parser.read(filenames=loaded, encoding="utf-8")
+
+    fresh = ConfigWrapper(parser)
+    for sec_name, fresh_section in fresh._sections.items():
+        old_section = config._sections.get(sec_name)
+        if old_section is None:
+            config._sections[sec_name] = fresh_section
+            continue
+        # 先记下代码侧赋值（重载后要盖过文件值），再换数据源与缓存
+        overrides = {
+            option: old_section._cache[option]
+            for option in old_section._assigned
+            if option in old_section._cache
+        }
+        old_section._section = fresh_section._section
+        old_section._cache = fresh_section._cache
+        # 代码里赋过值的项优先于 config.ini
+        old_section._cache.update(overrides)
+
+    PROJECT_CONFIG_PATH = loaded
+    return loaded
+
+
 def option_was_set_outside_project(section: str, option: str) -> bool:
     """该配置项是否被代码（conftest / 用例）赋值过，而不是只来自 config.ini。
 

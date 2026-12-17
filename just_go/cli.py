@@ -26,7 +26,12 @@ import sys
 import tempfile
 import zipfile
 
-from just_go._internal.settings import FFMPEG_PATH, config, playwright_ffmpeg_path
+from just_go._internal.settings import (
+    FFMPEG_PATH,
+    config,
+    playwright_ffmpeg_path,
+    reload_config_for_project,
+)
 from just_go._internal.settings import FRAMEWORK_ROOT as PACKAGE_ROOT
 
 # settings.FRAMEWORK_ROOT 是 just_go 包目录（框架自带 configs/ 就在它下面）；
@@ -160,17 +165,29 @@ def _extract_parallel(argv: list) -> tuple:
     return workers, dist, rest
 
 
-def _warn_if_xdist_missing(env: dict) -> None:
-    """并行执行依赖 pytest-xdist：进程里没装时立刻给出安装提示，而不是等 pytest 报 unknown option"""
+def _warn_if_xdist_missing(interpreter: list) -> None:
+    """并行执行依赖 pytest-xdist：**实际跑 pytest 的那个解释器**里没有时给出提示。
+
+    检测必须用将要执行 pytest 的解释器（项目虚拟环境），不能只在当前 CLI 进程里
+    import——CLI 常见用全局 Python 启动，而 xdist 装在项目虚拟环境里，用本进程判断
+    会误报「未安装」并直接退出，把本来能正常并行的运行拦下来。
+    """
     try:
-        import xdist  # noqa: F401
-    except ImportError:
-        print(
-            "未安装 pytest-xdist，无法并行执行。安装后重试：\n"
-            "    just-go shell <项目名>   # 进入项目虚拟环境\n"
-            "    pipenv install pytest-xdist"
-        )
-        raise SystemExit(2)
+        rc = subprocess.run(
+            interpreter + ["-c", "import xdist"],
+            capture_output=True,
+            text=True,
+        ).returncode
+    except OSError:
+        return  # 解释器都跑不起来时交给正式运行去报错，这里不越权阻拦
+    if rc == 0:
+        return
+    print(
+        "未安装 pytest-xdist，无法并行执行。安装后重试：\n"
+        "    just-go shell <项目名>   # 进入项目虚拟环境\n"
+        "    pipenv install pytest-xdist"
+    )
+    raise SystemExit(2)
 
 
 def cmd_run(args) -> int:
@@ -184,7 +201,12 @@ def cmd_run(args) -> int:
         project_name = os.path.basename(os.path.abspath(args.target))
     project_root = normalize_path(project_root)
 
-    # 2. 并行参数：命令行 --parallel/-n 优先（argparse 已解析），其次 config.ini [run] parallel；
+    # 2. 配置：本模块 import 时就按「当前工作目录」把配置读死了，而 just-go run
+    #    允许在任意目录执行、按注册表解析项目。这里按真正的项目根重读一次，
+    #    否则项目 config.ini 里的 run.parallel 等设置会被静默忽略（表现为配了并行却串行）。
+    reload_config_for_project(project_root)
+
+    # 3. 并行参数：命令行 --parallel/-n 优先（argparse 已解析），其次 config.ini [run] parallel；
     #    透传参数里的 -n/xdist 写法同样识别（两种写法都能用）
     pytest_args = list(args.pytest_args)
     cli_workers, cli_dist, pytest_args = _extract_parallel(pytest_args)
@@ -201,8 +223,6 @@ def cmd_run(args) -> int:
         if worker_count < 0:
             raise SystemExit("错误：并行数不能为负数（0 表示不并行）")
         parallel_args = ["-n", str(worker_count), "--dist", str(dist)]
-        # 只有显式要求并行时才检查 xdist，避免普通运行被无谓拦下
-        _warn_if_xdist_missing(os.environ.copy())
 
     # 3. 环境：优先使用被测项目的独立 pipenv 虚拟环境（每项目一套依赖，
     #    由项目 Pipfile 决定）；无 venv 时用当前 Python 环境直接执行
@@ -212,15 +232,13 @@ def cmd_run(args) -> int:
     if args.output:
         env["JUSTGO_OUTPUT_ROOT"] = os.path.abspath(os.path.expanduser(args.output))
         print(f"运行产物输出目录：{env['JUSTGO_OUTPUT_ROOT']}")
-    if worker_count and worker_count != 1:
-        print(f"并行执行：{worker_count} 个 worker（分配方式 {dist}）")
+
     venv = _project_venv_path(project_root)
     if venv and not os.environ.get("JUSTGO_SKIP_PROJECT_VENV"):
         env["PIPENV_IGNORE_VIRTUALENVS"] = "1"
-        cmd = [
-            shutil.which("pipenv"),
-            "run",
-            "python",
+        # 用 pipenv 解析出的解释器跑 pytest
+        interpreter = shutil.which("pipenv") and [shutil.which("pipenv"), "run", "python"]
+        cmd = interpreter + [
             "-m",
             "pytest",
             "-p",
@@ -230,8 +248,8 @@ def cmd_run(args) -> int:
         ] + parallel_args + pytest_args
         print(f"使用项目虚拟环境：{os.path.basename(venv)}")
     else:
-        cmd = [
-            sys.executable,
+        interpreter = [sys.executable]
+        cmd = interpreter + [
             "-m",
             "pytest",
             "-p",
@@ -239,6 +257,16 @@ def cmd_run(args) -> int:
             "-p",
             "no:playwright",
         ] + parallel_args + pytest_args
+
+    if worker_count and worker_count != 1:
+        # 只有显式要求并行时才检查，避免普通运行被无谓拦下；
+        # 检查必须用上面确定的那个解释器（xdist 通常装在项目虚拟环境里）
+        _warn_if_xdist_missing(interpreter)
+        print(f"并行执行：{worker_count} 个 worker（分配方式 {dist}）")
+
+    print(f"执行测试项目：{project_root}")
+    result = subprocess.run(cmd, cwd=project_root, env=env)
+    return result.returncode
 
     print(f"执行测试项目：{project_root}")
     result = subprocess.run(cmd, cwd=project_root, env=env)
@@ -603,14 +631,16 @@ def cmd_config(args) -> int:
         print(f"没有配置节 [{section}]")
         return 1
 
-    from just_go._internal.settings import PROJECT_CONFIG_PATH, ROOTDIR
+    # 用模块属性访问：PROJECT_CONFIG_PATH 可能被 reload_config_for_project 更新，
+    # from ... import 拿到的是旧绑定
+    from just_go._internal import settings as _settings
 
-    print(f"测试项目根：{ROOTDIR}")
+    print(f"测试项目根：{_settings.ROOTDIR}")
     print(
         "配置来源：框架默认 just_go/configs/config.ini"
-        + (f" + {PROJECT_CONFIG_PATH}" if PROJECT_CONFIG_PATH else "")
+        + (f" + {_settings.PROJECT_CONFIG_PATH}" if _settings.PROJECT_CONFIG_PATH else "")
     )
-    if not PROJECT_CONFIG_PATH:
+    if not _settings.PROJECT_CONFIG_PATH:
         print("（项目根没有 config.ini；需要覆盖默认值或自定义配置节时自建，只写要改的项）")
     print("阶段说明：startup=运行前（改 config.ini 后重启）；runtime=运行时（conftest 里改即时生效）")
     print()
@@ -914,6 +944,16 @@ def main(argv=None) -> int:
         raise SystemExit(
             "错误：`install ffmpeg` 已合并到 `install record`（一次装齐 page 与 desktop "
             "两种录屏依赖）。请改用：just-go install record"
+        )
+    if len(argv) >= 2 and argv[0] == "shell" and any(
+        a in ("-n", "--parallel", "--numprocesses") or a.startswith(("-n", "--parallel="))
+        for a in argv[2:]
+    ):
+        # shell 只负责「进入项目虚拟环境」，并行数是 run 的选项；
+        # 直接写 `just-go shell 项目 -n 6` 只会得到 unrecognized arguments。
+        raise SystemExit(
+            "错误：`shell` 不支持并行参数（它只负责进入项目虚拟环境）。\n"
+            f"请改用：just-go run {argv[1]} -n <N>"
         )
     parser = build_parser()
     args = parser.parse_args(argv)

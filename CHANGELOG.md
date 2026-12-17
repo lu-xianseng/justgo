@@ -3,6 +3,33 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 版本号递增规则：修复 `x.y.patch+1`，新功能 `x.minor+1`，不兼容变更 `major+1`。
 
+## [0.4.5] - 2026-12-17
+
+### 修复
+- **在任意目录执行 `just-go run <项目>` 时读不到项目 config.ini**：配置在 import
+  时就按「当前工作目录」固化（`ROOTDIR` / `CONFIG_SPEC` 全部值），而 `just-go run`
+  支持在任意目录执行、按注册表解析项目根——解析出真正的项目根时配置早已定型，
+  于是项目 `config.ini` 被静默忽略，`run.parallel` 用框架默认值 0，表现为
+  **「配了并行却一直串行」**；同样受影响的还有 `run.window_size` / `run.viewport`、
+  `record.*`、`report.single_mode` 等全部项目级配置。
+  现在 `cmd_run` 解析出项目根后调用 `reload_config_for_project()` 重读配置。
+  该函数**就地更新**现有配置对象（不换新实例），因为各模块都是
+  `from ... import config` 绑定，换对象对已导入的引用无效；代码里赋过值的项
+  （如 conftest 中设置）仍优先于文件值。
+- **并行前的 xdist 检查用错了 Python 环境**：`_warn_if_xdist_missing` 原本在 CLI
+  进程里 `import xdist`，但 `just-go` 常用全局 Python 启动，而 xdist 装在项目虚拟
+  环境里，因此会误报「未安装 pytest-xdist」并直接 `SystemExit(2)`，把本可正常并行
+  的运行拦下。现在改为用**实际执行 pytest 的解释器**探测。
+
+### 变更
+- `just-go shell <项目> -n 6` 这类写法给出明确提示（`-n` 是 `run` 的选项，
+  `shell` 只负责进入虚拟环境），不再只报 `unrecognized arguments`。
+
+### 测试
+- 新增 14 项：配置重载（读取项目文件、缺文件回落默认、保持同一对象使已导入引用生效、
+  代码赋值优先于文件、重载后仍可 `del` 撤销）、`cmd_run` 从非项目目录读取并行配置、
+  命令行 `-n` 覆盖文件值、xdist 检查针对目标解释器而非当前进程、`shell` 并行参数提示。
+
 ## [0.4.4] - 2026-12-17
 
 ### 新增

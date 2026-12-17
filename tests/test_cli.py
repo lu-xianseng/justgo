@@ -351,3 +351,117 @@ def test_cli_importable_without_pytest_or_allure():
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip().endswith("ok")
+
+
+class TestCmdRunReadsProjectConfig:
+    """just-go run 在任意目录执行也要读到项目 config.ini（0.4.5 修复）"""
+
+    def _project(self, tmp_path, parallel):
+        proj = _mk_project(tmp_path)
+        (proj / "config.ini").write_text(
+            f"[run]\nparallel = {parallel}\n", encoding="utf-8"
+        )
+        return proj
+
+    def _run(self, monkeypatch, tmp_path, proj, extra_args=()):
+        """执行 cmd_run，返回 (传给 pytest 的参数, 打印输出)"""
+        from just_go._internal import settings
+
+        calls = []
+        monkeypatch.setattr(cli.subprocess, "run", lambda cmd, *a, **k: calls.append(cmd) or FakeResult())
+        monkeypatch.setattr(cli, "_project_venv_path", lambda root: None)
+        monkeypatch.delenv("JUSTGO_SKIP_PROJECT_VENV", raising=False)
+        # 模拟「从别的目录运行」：当前工作目录不是项目根
+        other = tmp_path / "elsewhere"
+        other.mkdir(exist_ok=True)
+        monkeypatch.chdir(other)
+        args = _Args_run(str(proj), list(extra_args))
+        try:
+            cli.cmd_run(args)
+        finally:
+            settings.reload_config_for_project(os.getcwd())
+        # 最后一个才是真正启动 pytest 的命令；之前的可能是 xdist 探测
+        return calls[-1]
+
+    def test_parallel_comes_from_project_config(self, monkeypatch, tmp_path):
+        proj = self._project(tmp_path, 6)
+        cmd = self._run(monkeypatch, tmp_path, proj)
+        assert "-n" in cmd and cmd[cmd.index("-n") + 1] == "6"
+
+    def test_cli_n_overrides_project_config(self, monkeypatch, tmp_path):
+        proj = self._project(tmp_path, 6)
+        cmd = self._run(monkeypatch, tmp_path, proj, ("-n", "2"))
+        assert cmd[cmd.index("-n") + 1] == "2"
+
+    def test_no_parallel_when_config_is_zero(self, monkeypatch, tmp_path):
+        proj = self._project(tmp_path, 0)
+        cmd = self._run(monkeypatch, tmp_path, proj)
+        assert "-n" not in cmd
+
+
+class _Args_run:
+    """cmd_run 需要的参数对象"""
+
+    def __init__(self, target, pytest_args=None, parallel=None, output=None):
+        self.target = target
+        self.pytest_args = pytest_args or []
+        self.parallel = parallel
+        self.output = output
+
+
+class TestXdistCheckUsesTargetInterpreter:
+    """xdist 检查必须用真正执行 pytest 的解释器，而不是 CLI 自己的进程
+
+    背景（0.4.5 修复）：just-go 常用全局 Python 启动，xdist 装在项目虚拟环境里；
+    旧实现直接在 CLI 进程里 import xdist，会误报「未安装」并 SystemExit(2)，
+    把本来能并行的运行直接拦下来。
+    """
+
+    def test_passes_when_target_interpreter_has_xdist(self, monkeypatch):
+        monkeypatch.setattr(cli.subprocess, "run", lambda cmd, *a, **k: FakeResult(0))
+        cli._warn_if_xdist_missing([sys.executable])  # 不抛异常即通过
+
+    def test_exits_when_target_interpreter_lacks_xdist(self, monkeypatch):
+        monkeypatch.setattr(cli.subprocess, "run", lambda cmd, *a, **k: FakeResult(1))
+        with pytest.raises(SystemExit) as exc:
+            cli._warn_if_xdist_missing([sys.executable])
+        assert exc.value.code == 2
+
+    def test_checks_provided_interpreter_not_current_process(self, monkeypatch):
+        """用假解释器验证：检查的是传入的那条命令，本进程有没有 xdist 无关"""
+        seen = []
+        monkeypatch.setattr(
+            cli.subprocess, "run", lambda cmd, *a, **k: seen.append(cmd) or FakeResult(0)
+        )
+        cli._warn_if_xdist_missing(["some-python", "run", "python"])
+        assert seen[0][:3] == ["some-python", "run", "python"]
+
+    def test_missing_interpreter_does_not_block(self, monkeypatch):
+        """解释器都跑不起来时不越权阻拦，交给正式运行报错"""
+
+        def boom(cmd, *a, **k):
+            raise OSError("no such file")
+
+        monkeypatch.setattr(cli.subprocess, "run", boom)
+        cli._warn_if_xdist_missing(["nonexistent-python"])
+
+
+def test_shell_with_parallel_flag_hints_run(capsys):
+    """`just-go shell 项目 -n 6` 要说明并行参数属于 run，而不是只报 unrecognized"""
+    from just_go import cli
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["shell", "autolib", "-n", "6"])
+    msg = str(exc.value)
+    assert "shell" in msg and "-n" in msg
+    assert "just-go run autolib -n" in msg
+
+
+def test_shell_without_extra_args_unaffected(monkeypatch):
+    """正常 shell 用法不受提示逻辑影响"""
+    from just_go import cli
+
+    called = []
+    monkeypatch.setattr(cli, "cmd_shell", lambda args: called.append(args.target) or 0)
+    assert cli.main(["shell", "someproj"]) == 0
+    assert called == ["someproj"]

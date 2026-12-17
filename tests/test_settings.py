@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """settings 配置包装单元测试：属性访问 / 布尔解析 / 运行时覆盖"""
+import os
+
 import pytest
 
 from just_go._internal.settings import ConfigWrapper
@@ -132,3 +134,85 @@ class TestApplyEnv:
         module.setup_env({"dev": "http://dev"})
         module.apply_env("staging")
         assert module.os.environ["JUSTGO_TEST_BASE_URL"] == "http://dev"
+
+
+class TestReloadConfigForProject:
+    """reload_config_for_project：从任意目录运行 just-go run 时也要读到项目 config.ini
+
+    背景（0.4.5 修复）：settings 在 import 时按「当前工作目录」把配置读死，
+    而 just-go run 允许在任意目录执行、按注册表解析项目，导致项目里的
+    run.parallel 等设置被静默忽略（表现为配了并行却串行）。
+    """
+
+    def _make_project(self, tmp_path, content):
+        (tmp_path / "config.ini").write_text(content, encoding="utf-8")
+        return str(tmp_path)
+
+    def test_reads_project_config(self, tmp_path):
+        from just_go._internal import settings
+
+        root = self._make_project(tmp_path, "[run]\nparallel = 6\nparallel_dist = loadfile\n")
+        loaded = settings.reload_config_for_project(root)
+        try:
+            assert loaded == str(tmp_path / "config.ini")
+            assert settings.config.run.parallel == 6
+            assert settings.config.run.parallel_dist == "loadfile"
+        finally:
+            settings.reload_config_for_project(os.getcwd())
+
+    def test_missing_project_config_falls_back_to_framework_default(self, tmp_path):
+        from just_go._internal import settings
+
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        loaded = settings.reload_config_for_project(str(empty))
+        try:
+            assert loaded == ""
+            # 框架默认
+            assert settings.config.run.parallel == 0
+        finally:
+            settings.reload_config_for_project(os.getcwd())
+
+    def test_keeps_same_object_so_imported_references_see_new_values(self, tmp_path):
+        """各模块都是 from ... import config，换新对象会让它们看不到更新"""
+        from just_go import cli
+        from just_go._internal import settings
+
+        obj_before = settings.config
+        root = self._make_project(tmp_path, "[run]\nparallel = 4\n")
+        settings.reload_config_for_project(root)
+        try:
+            assert settings.config is obj_before
+            assert cli.config is obj_before
+            assert cli.config.run.parallel == 4
+        finally:
+            settings.reload_config_for_project(os.getcwd())
+
+    def test_programmatic_assignment_wins_over_file(self, tmp_path):
+        """conftest 里赋过值的项不应被重载冲掉"""
+        from just_go._internal import settings
+
+        section = settings.config.run
+        section.parallel = 9
+        try:
+            root = self._make_project(tmp_path, "[run]\nparallel = 2\n")
+            settings.reload_config_for_project(root)
+            assert settings.config.run.parallel == 9
+        finally:
+            # 撤销代码赋值，回落到文件值，避免污染后续测试
+            del settings.config.run.parallel
+            settings.reload_config_for_project(os.getcwd())
+
+    def test_assignment_can_be_undone_after_reload(self, tmp_path):
+        """重载后仍能通过 del 撤销代码赋值，回到文件值"""
+        from just_go._internal import settings
+
+        root = self._make_project(tmp_path, "[run]\nparallel = 3\n")
+        settings.reload_config_for_project(root)
+        try:
+            settings.config.run.parallel = 7
+            assert settings.config.run.parallel == 7
+            del settings.config.run.parallel
+            assert settings.config.run.parallel == 3
+        finally:
+            settings.reload_config_for_project(os.getcwd())
