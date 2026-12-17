@@ -108,7 +108,18 @@ def pytest_sessionstart(session):
 
     并行时主进程已完成收集（含 tag 校验与筛选），worker 再加载一遍既浪费、
     也会让「缺失 tag 的用例」在 worker 侧被重复过滤；这里只在主进程加载。
+
+    同时在这里做浏览器预检：这是 conftest 已导入（browser_path 可能在其中被赋值）
+    而用例尚未开始的唯一位置。配错路径时直接退出，不要每条用例各抛一次。
     """
+    try:
+        _require_browser_path()
+    except ConfigError as exc:
+        # 直接抛会被 pytest 包成 INTERNALERROR，堆栈盖住真正的提示。
+        # 这里用日志给出完整提示，再以非零码干净退出（pytest.exit 若带 message
+        # 会在结束时再打印一次异常摘要，所以消息只走日志）。
+        logger.error(str(exc))
+        pytest.exit("浏览器配置不可用，已终止本次运行", returncode=pytest.ExitCode.USAGE_ERROR)
     if worker_id():
         return
     logger.info("开始加载测试用例标记数据...")
@@ -761,6 +772,56 @@ def _require_playwright_ffmpeg() -> None:
         f"{playwright_record_install_hint()}；"
         "只想先跑用例可加 `--record=no`",
     )
+
+
+# 常见 Chrome 安装位置：配置的路径不存在时用来给出「是不是装在这儿了」的提示
+_CHROME_CANDIDATES = (
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+)
+
+
+def _find_browser_candidates() -> list:
+    """探测本机常见的 Chrome/Edge 安装路径（只返回真实存在的）"""
+    found = []
+    for raw in _CHROME_CANDIDATES:
+        path = os.path.expandvars(raw)
+        if os.path.isfile(path) and path not in found:
+            found.append(path)
+    return found
+
+
+def _require_browser_path() -> None:
+    """浏览器预检：config.framework.browser_path 配了却不存在时，开跑前就退出。
+
+    留空是合法配置（用 Playwright 自带浏览器），不检查。
+
+    为什么要预检：配错的路径只会在**每条用例**的 fixture setup 里由
+    `browser_type.launch()` 抛 "executable doesn't exist"，一条用例一次、
+    整批跑完才停，既浪费时间又刷屏，真正原因淹没在重复堆栈里。
+    """
+    configured = (getattr(config.framework, "browser_path", "") or "").strip()
+    if not configured:
+        return  # 用 Playwright 自带浏览器
+    path = os.path.expandvars(os.path.expanduser(configured))
+    if os.path.isfile(path):
+        return
+
+    hint = (
+        f"配置的浏览器不存在：{configured}\n"
+        "  1) 改 <项目根>/config.ini 的 [framework] browser_path 为实际路径；\n"
+        "  2) 或留空，改用 Playwright 自带浏览器"
+        "（pipenv run python -m playwright install chromium）"
+    )
+    candidates = _find_browser_candidates()
+    if candidates:
+        hint += "\n  本机检测到以下浏览器，可能是想配其中一个：\n" + "\n".join(
+            f"    {c}" for c in candidates
+        )
+    raise ConfigError(hint)
 
 
 def _page_record_done(recorder: PageRecorder | None, item, resolve=None) -> None:

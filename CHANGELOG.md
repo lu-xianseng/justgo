@@ -3,6 +3,16 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 版本号递增规则：修复 `x.y.patch+1`，新功能 `x.minor+1`，不兼容变更 `major+1`。
 
+## [0.4.4] - 2026-12-17
+
+### 新增
+- **浏览器路径预检**：`config.framework.browser_path` 配了却指向不存在的文件时，
+  在用例开始前（`pytest_sessionstart`）直接以退出码 4 终止，并列出本机探测到的
+  Chrome/Edge 路径供直接抄用。此前要等到**每条用例**的 fixture setup 里由
+  `browser_type.launch()` 抛 `executable doesn't exist`，一条用例一次、整批跑完才停，
+  真正原因淹没在重复堆栈里。留空仍表示用 Playwright 自带浏览器，不受影响。
+  支持 `%VAR%` 与 `~` 展开；并行（xdist）下同样只退出一次，不会 worker crash。
+
 ## [0.4.3] - 2026-12-17
 
 ### 修复

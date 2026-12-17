@@ -41,7 +41,8 @@ RUNTIME = "runtime"
 CONFIG_SPEC: Dict[Tuple[str, str], Tuple[str, Any, str, str]] = {
     # ---- [framework] ----
     ("framework", "browser_path"): (
-        "str", "", STARTUP, "浏览器可执行文件路径（留空用 Playwright 自带浏览器）"
+        "str", "", STARTUP,
+        "浏览器可执行文件路径（留空用 Playwright 自带浏览器）；配了却不存在时开跑前直接退出",
     ),
     ("framework", "log_path"): ("str", "logs", STARTUP, "日志目录名（相对测试项目根）"),
     ("framework", "report_path"): ("str", "reports", STARTUP, "报告目录名（相对测试项目根）"),

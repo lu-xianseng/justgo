@@ -719,3 +719,65 @@ class TestSessionCleanup:
         plugin._close_async_session(loop, FakeDriver(), None, None, False, None, None)
         assert calls == ["driver.stop"]
         assert loop.is_closed()
+
+
+class TestRequireBrowserPath:
+    """浏览器路径预检：配了却不存在要开跑前退出，留空则放行"""
+
+    def _set(self, value):
+        from just_go._internal.plugin import config
+
+        config.framework.browser_path = value
+
+    def test_empty_means_playwright_builtin(self):
+        """留空是合法配置：用 Playwright 自带浏览器，不该报错"""
+        from just_go._internal.plugin import _require_browser_path
+
+        self._set("")
+        _require_browser_path()  # 不抛异常即为通过
+
+    def test_existing_path_passes(self):
+        from just_go._internal.plugin import _require_browser_path
+
+        self._set(os.path.abspath(__file__))
+        _require_browser_path()
+
+    def test_missing_path_raises_config_error(self):
+        from just_go._internal.errors import ConfigError
+        from just_go._internal.plugin import _require_browser_path
+
+        self._set(r"C:\definitely-not-here\chrome.exe")
+        with pytest.raises(ConfigError, match="浏览器不存在"):
+            _require_browser_path()
+
+    def test_error_message_lists_candidates(self, monkeypatch):
+        """报错要给出本机探测到的浏览器，方便用户直接抄路径"""
+        import just_go._internal.plugin as plugin
+        from just_go._internal.errors import ConfigError
+
+        self._set(r"C:\definitely-not-here\chrome.exe")
+        monkeypatch.setattr(
+            plugin, "_find_browser_candidates", lambda: [r"D:\somewhere\chrome.exe"]
+        )
+        with pytest.raises(ConfigError) as exc:
+            plugin._require_browser_path()
+        assert r"D:\somewhere\chrome.exe" in str(exc.value)
+
+    def test_expands_environment_variables(self, monkeypatch, tmp_path):
+        """配置里写 %LOCALAPPDATA% 这类变量时要能展开"""
+        from just_go._internal.plugin import _require_browser_path
+
+        exe = tmp_path / "chrome.exe"
+        exe.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("MY_TEST_BROWSER_DIR", str(tmp_path))
+        self._set(r"%MY_TEST_BROWSER_DIR%\chrome.exe")
+        _require_browser_path()
+
+    def test_find_candidates_returns_existing_only(self, monkeypatch, tmp_path):
+        import just_go._internal.plugin as plugin
+
+        real = tmp_path / "chrome.exe"
+        real.write_text("x", encoding="utf-8")
+        monkeypatch.setattr(plugin, "_CHROME_CANDIDATES", (str(real), r"C:\nope\chrome.exe"))
+        found = plugin._find_browser_candidates()
+        assert found == [str(real)]

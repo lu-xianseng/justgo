@@ -296,7 +296,7 @@ just-go config image      # 只看某一节
 
 | 项 | 类型 | 阶段 | 说明 |
 | --- | --- | --- | --- |
-| `browser_path` | str | startup | 浏览器可执行文件路径（留空用 Playwright 自带） |
+| `browser_path` | str | startup | 浏览器可执行文件路径（留空用 Playwright 自带）。配了却不存在时开跑前直接退出，并列出本机探测到的浏览器路径 |
 | `log_path` / `report_path` / `cache_path` | str | startup | 产物目录名（默认 `logs` / `reports` / `cache`） |
 | `allure_path` | str | startup | 留空自动查找：PATH → `~/.just-go/allure/*/bin`（多版本取最新） |
 | `ffmpeg_path` | str | startup | 留空自动查找：PATH → `~/.just-go/ffmpeg` |
@@ -581,6 +581,9 @@ ffmpeg 还没等到 `stop()` 就先退出了（被系统结束、抓屏设备被
 
 **浏览器起不来 / Playwright 报错？**
 `just-go install playwright`；配了 `framework.browser_path` 时确认该路径存在。
+**0.4.4 起**，`browser_path` 会在开跑前预检：配了却不存在时直接以退出码 4 终止，
+并列出本机探测到的 Chrome/Edge 路径，不再等到每条用例 setup 时才报
+`executable doesn't exist`（一条用例一次、整批跑完才停）。留空表示用 Playwright 自带浏览器。
 报 `Playwright Sync API inside the asyncio loop` 说明有插件或 `sitecustomize` 提前起了事件循环，
 框架会在日志里打印检测到的 loop 与活动任务。**0.4.2 起**，浏览器启动阶段自身失败（launch /
 new_context / new_page 抛异常）也会被彻底收尾，不再把 driver 的事件循环留给下一条用例——
