@@ -465,3 +465,47 @@ def test_shell_without_extra_args_unaffected(monkeypatch):
     monkeypatch.setattr(cli, "cmd_shell", lambda args: called.append(args.target) or 0)
     assert cli.main(["shell", "someproj"]) == 0
     assert called == ["someproj"]
+
+
+class TestXdistCheckRunsInProjectRoot:
+    """xdist 检查必须在项目根下执行（0.4.7 修复）
+
+    背景：interpreter 是 `pipenv run python` 时，pipenv 按**当前工作目录**找 Pipfile。
+    若在别处执行，pipenv 找不到项目 Pipfile，会新建一个空环境（还会在用户目录留下
+    垃圾 Pipfile），于是从空环境 import xdist 失败，误报「未安装 pytest-xdist」。
+    真实表现：在项目目录里 `just-go run` 能并行，在别的目录就报缺 xdist。
+    """
+
+    def test_passes_cwd_and_env_to_subprocess(self, monkeypatch, tmp_path):
+        seen = {}
+
+        def fake_run(cmd, *a, **kw):
+            seen["cmd"] = cmd
+            seen["cwd"] = kw.get("cwd")
+            seen["env"] = kw.get("env")
+            return FakeResult(0)
+
+        monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        env = {"PIPENV_IGNORE_VIRTUALENVS": "1"}
+        cli._warn_if_xdist_missing(["pipenv", "run", "python"], str(tmp_path), env)
+
+        assert seen["cwd"] == str(tmp_path), "必须在项目根下执行，否则 pipenv 会新建空环境"
+        assert seen["env"] is env
+
+    def test_missing_xdist_runs_in_project_root_too(self, monkeypatch, tmp_path):
+        """即使要报错退出，探测本身也要在项目根下跑，不能污染用户目录"""
+        seen = {}
+
+        def fake_run(cmd, *a, **kw):
+            seen["cwd"] = kw.get("cwd")
+            return FakeResult(1)
+
+        monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        with pytest.raises(SystemExit):
+            cli._warn_if_xdist_missing(["pipenv", "run", "python"], str(tmp_path))
+        assert seen["cwd"] == str(tmp_path)
+
+    def test_without_project_root_still_works(self, monkeypatch):
+        """不传项目根时不崩溃（保持向后兼容的默认行为）"""
+        monkeypatch.setattr(cli.subprocess, "run", lambda cmd, *a, **k: FakeResult(0))
+        cli._warn_if_xdist_missing(["python"])

@@ -3,6 +3,18 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 版本号递增规则：修复 `x.y.patch+1`，新功能 `x.minor+1`，不兼容变更 `major+1`。
 
+## [0.4.7] - 2026-12-17
+
+### 修复
+- **从非项目目录运行 `just-go run <项目> -n N` 仍误报「未安装 pytest-xdist」**：
+  0.4.5 已把检测改用「实际跑 pytest 的解释器」，但漏了一个前提——解释器是
+  `pipenv run python` 时，**pipenv 按当前工作目录找 Pipfile**。在项目目录外执行
+  时它找不到项目的 Pipfile，会转而新建一个空的虚拟环境（并在用户目录留下
+  垃圾 `Pipfile`），从那个空环境 `import xdist` 自然失败。
+  表现为：`cd` 进项目目录能并行，在别处就报缺 xdist。
+  现在探测时传入 `cwd=项目根` 与同一份环境变量；顺带清掉了 `cmd_run` 里一段
+  编辑残留的死代码（重复的 `subprocess.run`）。
+
 ## [0.4.6] - 2026-12-17
 
 ### 修复

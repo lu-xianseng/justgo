@@ -165,18 +165,25 @@ def _extract_parallel(argv: list) -> tuple:
     return workers, dist, rest
 
 
-def _warn_if_xdist_missing(interpreter: list) -> None:
+def _warn_if_xdist_missing(interpreter: list, project_root: str = None, env: dict = None) -> None:
     """并行执行依赖 pytest-xdist：**实际跑 pytest 的那个解释器**里没有时给出提示。
 
-    检测必须用将要执行 pytest 的解释器（项目虚拟环境），不能只在当前 CLI 进程里
-    import——CLI 常见用全局 Python 启动，而 xdist 装在项目虚拟环境里，用本进程判断
-    会误报「未安装」并直接退出，把本来能正常并行的运行拦下来。
+    两个前提缺一不可：
+    1. 用将要执行 pytest 的解释器（项目虚拟环境），不能在当前 CLI 进程里 import——
+       CLI 常见用全局 Python 启动，xdist 装在项目 venv 里，用本进程判断会误报。
+    2. 在**项目根**下执行。解释器是 `pipenv run python` 时，pipenv 按当前工作目录
+       找 Pipfile：在别处执行会找不到项目的 Pipfile，转而新建一个空环境
+       （还会在用户目录留下垃圾 Pipfile），于是又误报缺少 xdist。
     """
+    kwargs = {"capture_output": True, "text": True}
+    if project_root:
+        kwargs["cwd"] = project_root
+    if env:
+        kwargs["env"] = env
     try:
         rc = subprocess.run(
             interpreter + ["-c", "import xdist"],
-            capture_output=True,
-            text=True,
+            **kwargs,
         ).returncode
     except OSError:
         return  # 解释器都跑不起来时交给正式运行去报错，这里不越权阻拦
@@ -260,13 +267,10 @@ def cmd_run(args) -> int:
 
     if worker_count and worker_count != 1:
         # 只有显式要求并行时才检查，避免普通运行被无谓拦下；
-        # 检查必须用上面确定的那个解释器（xdist 通常装在项目虚拟环境里）
-        _warn_if_xdist_missing(interpreter)
+        # 必须用上面确定的解释器、传同一份 env、并在项目根下执行
+        # （pipenv 按 cwd 找 Pipfile，在别处会新建空环境从而误报缺 xdist）
+        _warn_if_xdist_missing(interpreter, project_root, env)
         print(f"并行执行：{worker_count} 个 worker（分配方式 {dist}）")
-
-    print(f"执行测试项目：{project_root}")
-    result = subprocess.run(cmd, cwd=project_root, env=env)
-    return result.returncode
 
     print(f"执行测试项目：{project_root}")
     result = subprocess.run(cmd, cwd=project_root, env=env)
