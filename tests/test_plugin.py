@@ -624,8 +624,8 @@ class TestPlaywrightFFmpegPrecheck:
         monkeypatch.setattr(plugin, "record_mode", "page")
 
     def test_missing_encoder_raises_with_install_command(self, monkeypatch, tmp_path):
-        from just_go._internal.errors import SoftwareNotInstallError
         import just_go._internal.plugin as plugin
+        from just_go._internal.errors import SoftwareNotInstallError
 
         self._enable(monkeypatch)
         monkeypatch.setattr(plugin, "playwright_ffmpeg_path", lambda: "")
