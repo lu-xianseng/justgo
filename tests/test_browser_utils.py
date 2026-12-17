@@ -266,12 +266,30 @@ class TestTabSwitchRebindsChildPages:
 
 
 class TestChainedElementSelector:
-    """链式 Element 的 selector 必须带上链式条件（frame_locator 只收字符串）"""
+    """链式 Element 的 selector 必须带上链式条件（frame_locator 只收字符串）
+
+    这条需要真实浏览器（链式条件是 Playwright 在运行时拼出来的）。CI 只装库、
+    不跑 playwright install，所以浏览器不可用时跳过：本机有浏览器时仍然真跑。
+    """
+
+    @staticmethod
+    def _browser_available() -> bool:
+        from playwright.sync_api import sync_playwright
+
+        try:
+            with sync_playwright() as p:
+                p.chromium.launch(headless=True).close()
+            return True
+        except Exception:  # noqa: BLE001  未安装浏览器 / 缺系统依赖
+            return False
 
     def test_nth_selector_includes_chain(self):
         from playwright.sync_api import sync_playwright
 
         from just_go.web import element
+
+        if not self._browser_available():
+            pytest.skip("未安装 Playwright 浏览器（playwright install），跳过真实浏览器用例")
 
         class Ele:
             iframe = element("iframe.list", "iframe")

@@ -183,7 +183,10 @@ def test_cmd_init_scaffold_collects(tmp_path, monkeypatch):
         [sys.executable, "-m", "pytest", "--collect-only", "-q"],
         cwd=str(target),
         capture_output=True,
-        text=True,
+        # 不用 text=True：Windows 中文系统按 gbk 解码，子进程输出的中文用例名会
+        # 抛 UnicodeDecodeError（stdout 变成 None），断言里变成 TypeError。
+        encoding="utf-8",
+        errors="replace",
         env={**os.environ, "PYTHONPATH": cli.FRAMEWORK_ROOT},
     )
     assert r.returncode == 0, r.stdout + r.stderr
@@ -347,7 +350,11 @@ def test_cli_importable_without_pytest_or_allure():
     )
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     r = subprocess.run(
-        [sys.executable, "-c", code], cwd=root, capture_output=True, text=True
+        [sys.executable, "-c", code],
+        cwd=root,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip().endswith("ok")
