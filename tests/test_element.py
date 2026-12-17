@@ -544,3 +544,22 @@ class TestPathLikeLogMasking:
         from just_go._internal.element import _fmt_raw
 
         assert _fmt_raw(Path("simple")) == '"simple"'
+
+
+class TestFmtRawBytesPathLike:
+    """__fspath__ 返回 bytes 的 PathLike 不能让日志格式化崩掉"""
+
+    def test_bytes_pathlike_is_handled(self):
+        import os
+
+        from just_go._internal.element import _fmt_raw
+
+        class BytesPath(os.PathLike):
+            def __fspath__(self):
+                return b"/tmp/logo.png"
+
+            def __str__(self):
+                return "BytesPath"
+
+        assert _fmt_raw(BytesPath()) == '"logo.png"'
+        assert _fmt_raw([BytesPath()]) == "[logo.png]"

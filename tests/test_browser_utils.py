@@ -339,3 +339,76 @@ class TestCaseControlModuleName:
 
         # 基类文件本身不校验：不抛异常即为通过
         CaseControl("C", (), {"__module__": "cases.case_base"})
+
+
+class TestInterceptResponseTabClose:
+    """被测方法里关闭当前标签页再切换时，不能等已关闭的页面"""
+
+    def test_close_then_switch_does_not_raise(self):
+        from playwright.sync_api import sync_playwright
+
+        if not TestChainedElementSelector._browser_available():
+            pytest.skip("未安装 Playwright 浏览器（playwright install），跳过真实浏览器用例")
+
+        class Obj(SyncWebUI):
+            def __init__(self, page):
+                self.page = page
+                self._SyncWebUI__api = None
+                self._SyncWebUI__api_context = page.context
+
+            def switch_to_latest_tab(self):
+                self.page = self.page.context.pages[-1]
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                ctx = browser.new_context()
+                p1 = ctx.new_page()
+                p1.set_content("<b>1</b>")
+                ctx.new_page().set_content("<b>2</b>")
+                obj = Obj(p1)
+
+                @SyncWebUI.intercept_response("/api/x")
+                def action(self):
+                    self.page.close()
+                    self.switch_to_latest_tab()
+
+                action(obj)  # 旧实现在这里抛 TargetClosedError
+            finally:
+                browser.close()
+
+
+class TestInterceptResponseListenerCleanup:
+    """监听仍要从注册它的 page 上移除（切标签后不能去新 page 上空转）"""
+
+    def test_listener_removed_from_registration_page(self):
+        class Page:
+            def __init__(self):
+                self.listeners = []
+
+            def on(self, event, handler):
+                self.listeners.append(handler)
+
+            def remove_listener(self, event, handler):
+                self.listeners.remove(handler)
+
+            def wait_for_load_state(self, *a, **k):
+                pass
+
+        p1, p2 = Page(), Page()
+
+        class Obj(SyncWebUI):
+            def __init__(self):
+                self.page = p1
+                self._SyncWebUI__api = None
+                self._SyncWebUI__api_context = p1
+
+        obj = Obj()
+
+        @SyncWebUI.intercept_response("/api/x")
+        def action(self):
+            self.page = p2
+
+        action(obj)
+        assert p1.listeners == []
+        assert p2.listeners == []

@@ -173,3 +173,13 @@ class TestSetProxyPartial:
         req.set_proxy(http="http://h")
         req.set_proxy()
         assert req.session.proxies == {}
+
+
+class TestSetProxyReplace:
+    """第二次 set_proxy(http=) 不能留下上一次的 https 代理"""
+
+    def test_second_http_overwrites_https(self):
+        req = Request()
+        req.set_proxy(http="http://h:8080")
+        req.set_proxy(http="http://h:9090")
+        assert req.session.proxies == {"http": "http://h:9090", "https": "http://h:9090"}

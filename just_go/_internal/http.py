@@ -284,6 +284,10 @@ class Request:
 
         两者都传 None 才表示清空代理；只传 https 时保留 http 的既有配置，
         不能把整个 proxies 清掉（否则请求绕过代理直连，抓包/审计静默失效）。
+
+        传了 http 时 https 跟着改（未显式给 https 就复用 http）：否则第二次
+        `set_proxy(http=...)` 会留下上一次的 https 代理，HTTPS 请求仍走旧地址，
+        而调用方以为已经切过去了。
         """
         if http is None and https is None:
             self.session.proxies = {}
@@ -291,7 +295,7 @@ class Request:
         proxies = dict(self.session.proxies or {})
         if http is not None:
             proxies["http"] = http
-            proxies.setdefault("https", https or http)
-        if https is not None:
+            proxies["https"] = https or http
+        elif https is not None:
             proxies["https"] = https
         self.session.proxies = proxies

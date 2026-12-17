@@ -180,7 +180,8 @@ def _parse_worker_count(workers) -> int | None:
         return None
     try:
         count = int(float(text))
-    except ValueError:
+    except (ValueError, OverflowError):
+        # inf / nan / 1e400 这类文本 float() 能过，int() 抛 OverflowError（不能只捕获 ValueError）
         raise SystemExit(f"错误：并行数必须是整数或 auto，当前值：{workers!r}") from None
     if count < 0:
         raise SystemExit(f"错误：并行数不能为负数（0 表示不并行），当前值：{workers!r}")

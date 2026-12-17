@@ -36,6 +36,22 @@ F = TypeVar("F", bound=Callable[..., Any])
 __all__ = ["SyncWebUI", "AsyncWebUI"]
 
 
+def _wait_load_state(page) -> None:
+    """等页面加载完成；页面已在方法内部被关闭时静默跳过。
+
+    intercept_response 的被测方法可能关闭当前标签页再切换（`close_current_tab`
+    就是这种用法），此时要等的是**切换后的存活页面**，而不是注册监听时那个。
+    已在旧实现上踩过：等注册时的 page 会抛 TargetClosedError，
+    让一个本来成功的流程变成异常。
+    """
+    if page is None:
+        return
+    try:
+        page.wait_for_load_state("domcontentloaded")
+    except Exception as exc:  # noqa: BLE001  页面已关闭 / context 已销毁
+        logger.debug(f"intercept_response 等待加载状态失败（页面可能已关闭）：{exc}")
+
+
 def _rebind_pages(owner, old_page, new_page, visited=None) -> None:
     """把 owner 及其（递归的）子对象里仍指向 old_page 的 ``.page`` 改绑到 new_page。
 
@@ -249,7 +265,7 @@ class SyncWebUI:
                 listened_page.on("response", response_handler)
                 try:
                     func(*args, **kwargs)
-                    listened_page.wait_for_load_state("domcontentloaded")
+                    _wait_load_state(obj.page)
                 finally:
                     listened_page.remove_listener("response", response_handler)
                     result = obj._justgo_response
@@ -503,7 +519,12 @@ class AsyncWebUI:
                 self_page.on("response", response_handler)
                 try:
                     await func(*args, **kwargs)
-                    await self_page.wait_for_load_state("domcontentloaded")
+                    # 等切换后的存活页面：方法内可能关闭当前标签页（理由同同步版）
+                    if obj.page is not None:
+                        try:
+                            await obj.page.wait_for_load_state("domcontentloaded")
+                        except Exception as exc:  # noqa: BLE001  页面已关闭
+                            logger.debug(f"intercept_response 等待加载状态失败：{exc}")
                 finally:
                     self_page.remove_listener("response", response_handler)
                     result = obj._justgo_response

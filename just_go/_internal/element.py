@@ -229,6 +229,20 @@ def _looks_like_path(value: str) -> bool:
     return drive or rooted or tail.endswith(_PATH_SUFFIXES)
 
 
+def _as_text(value):
+    """PathLike → str；``__fspath__`` 返回 bytes 时按 surrogateescape 解码。
+
+    只做 ``os.fspath`` 不够：返回 bytes 的 PathLike 会和后面基于 str 的
+    ``_looks_like_path`` / ``_basename`` 撞类型（TypeError），日志格式化不该因为
+    一个奇怪路径对象把用例搞挂。
+    """
+    if isinstance(value, os.PathLike):
+        value = os.fspath(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="surrogateescape")
+    return value
+
+
 def _fmt_raw(raw):
     """值格式化：文件路径只留文件名，超长截断
 
@@ -237,13 +251,10 @@ def _fmt_raw(raw):
     """
     if isinstance(raw, (Element, AsyncElement)):
         return repr(raw)
-    if isinstance(raw, os.PathLike):
-        raw = os.fspath(raw)
+    raw = _as_text(raw)
     if isinstance(raw, (list, tuple)):
         items = [
-            _basename(os.fspath(x) if isinstance(x, os.PathLike) else x)
-            if isinstance(x, (str, os.PathLike)) and _looks_like_path(os.fspath(x))
-            else str(x)
+            _basename(_as_text(x)) if _looks_like_path(_as_text(x)) else str(x)
             for x in raw
         ]
         text = "[" + ", ".join(items) + "]"

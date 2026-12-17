@@ -572,3 +572,10 @@ def test_worker_count_accepts_auto(monkeypatch):
         cli._parse_worker_count("abc")
     with pytest.raises(SystemExit):
         cli._parse_worker_count("-3"), "负数会被 xdist 静默当成串行，必须拒绝"
+
+
+@pytest.mark.parametrize("value", ["inf", "-inf", "nan", "1e400"])
+def test_worker_count_rejects_non_finite(value):
+    """inf / 1e400 能过 float()，int() 会抛 OverflowError；要转成干净的 SystemExit"""
+    with pytest.raises(SystemExit):
+        cli._parse_worker_count(value)
