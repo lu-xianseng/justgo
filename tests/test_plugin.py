@@ -763,15 +763,34 @@ class TestRequireBrowserPath:
             plugin._require_browser_path()
         assert r"D:\somewhere\chrome.exe" in str(exc.value)
 
-    def test_expands_environment_variables(self, monkeypatch, tmp_path):
-        """配置里写 %LOCALAPPDATA% 这类变量时要能展开"""
+    def test_expands_percent_variables(self, monkeypatch, tmp_path):
+        """%VAR% 写法要能展开——os.path.expandvars 在 Linux 上不认 %VAR%，
+        而配置文件要在各平台通用，所以框架自己补了这次展开"""
         from just_go._internal.plugin import _require_browser_path
 
         exe = tmp_path / "chrome.exe"
         exe.write_text("x", encoding="utf-8")
         monkeypatch.setenv("MY_TEST_BROWSER_DIR", str(tmp_path))
-        self._set(r"%MY_TEST_BROWSER_DIR%\chrome.exe")
+        # 用 os.sep 拼接，避免 Windows 风格的 \ 在 Linux 上拼不出有效路径
+        self._set("%MY_TEST_BROWSER_DIR%" + os.sep + "chrome.exe")
         _require_browser_path()
+
+    def test_expands_dollar_variables(self, monkeypatch, tmp_path):
+        """$VAR 写法在两种平台都要能展开"""
+        from just_go._internal.plugin import _require_browser_path
+
+        exe = tmp_path / "chrome.exe"
+        exe.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("MY_TEST_BROWSER_DIR2", str(tmp_path))
+        self._set("$MY_TEST_BROWSER_DIR2" + os.sep + "chrome.exe")
+        _require_browser_path()
+
+    def test_unknown_variable_left_as_is(self, monkeypatch):
+        """变量不存在时保持原样，不要展开成空串拼出乱七八糟的路径"""
+        import just_go._internal.plugin as plugin
+
+        monkeypatch.delenv("NO_SUCH_VAR_XYZ", raising=False)
+        assert plugin._expand_env("%NO_SUCH_VAR_XYZ%/chrome.exe") == "%NO_SUCH_VAR_XYZ%/chrome.exe"
 
     def test_find_candidates_returns_existing_only(self, monkeypatch, tmp_path):
         import just_go._internal.plugin as plugin

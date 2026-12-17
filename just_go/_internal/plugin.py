@@ -784,11 +784,26 @@ _CHROME_CANDIDATES = (
 )
 
 
+def _expand_env(text: str) -> str:
+    """展开路径里的环境变量，``%VAR%`` 与 ``$VAR`` 两种写法都支持。
+
+    ``os.path.expandvars`` 是平台相关的：Windows 认 ``%VAR%``，Linux/macOS 只认
+    ``$VAR``。配置文件要在各平台通用，所以这里补一次 ``%VAR%`` 的展开，
+    让 Windows 风格写法在 Linux 上也能生效（反过来的 ``$VAR`` 本来就通用）。
+    """
+    expanded = os.path.expandvars(text)
+
+    def _replace(match):
+        return os.environ.get(match.group(1), match.group(0))
+
+    return re.sub(r"%([A-Za-z_][A-Za-z0-9_]*)%", _replace, expanded)
+
+
 def _find_browser_candidates() -> list:
     """探测本机常见的 Chrome/Edge 安装路径（只返回真实存在的）"""
     found = []
     for raw in _CHROME_CANDIDATES:
-        path = os.path.expandvars(raw)
+        path = _expand_env(raw)
         if os.path.isfile(path) and path not in found:
             found.append(path)
     return found
@@ -806,7 +821,7 @@ def _require_browser_path() -> None:
     configured = (getattr(config.framework, "browser_path", "") or "").strip()
     if not configured:
         return  # 用 Playwright 自带浏览器
-    path = os.path.expandvars(os.path.expanduser(configured))
+    path = _expand_env(os.path.expanduser(configured))
     if os.path.isfile(path):
         return
 

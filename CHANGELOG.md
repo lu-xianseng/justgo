@@ -3,6 +3,17 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 版本号递增规则：修复 `x.y.patch+1`，新功能 `x.minor+1`，不兼容变更 `major+1`。
 
+## [0.4.6] - 2026-12-17
+
+### 修复
+- **`browser_path` 的 `%VAR%` 展开在 Linux/macOS 上不生效**：`os.path.expandvars`
+  是平台相关的——Windows 认 `%VAR%`，POSIX 只认 `$VAR`。0.4.4 起文档承诺支持
+  `%VAR%`，但在 Linux 上写的 `%LOCALAPPDATA%\...` 会被当成字面量，预检直接报
+  「配置的浏览器不存在」。现在框架自己补一次 `%VAR%` 展开，两种写法在两种平台
+  都可用；变量不存在时保持原样，不会展开成空串拼出错误路径。
+  同时修正了对应的单元测试：原用例用 Windows 反斜杠拼接路径，在 POSIX 上
+  必然失败（CI 的 ubuntu 任务因此红），改用 `os.sep`。
+
 ## [0.4.5] - 2026-12-17
 
 ### 修复
