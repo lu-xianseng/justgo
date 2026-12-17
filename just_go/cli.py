@@ -165,6 +165,29 @@ def _extract_parallel(argv: list) -> tuple:
     return workers, dist, rest
 
 
+def _parse_worker_count(workers) -> int | None:
+    """把并行数解析成 int；``auto`` / ``logical`` 是 xdist 原生写法，返回 None 表示原样透传。
+
+    返回 None 时不能自己算成具体数字：``-n auto`` 被改写成 ``-n 8`` 会与机器实际
+    核数脱节，交给 xdist 自己决定。
+
+    负数直接拒绝：xdist 遇到负数会静默按串行跑，用户以为并行配置生效了。
+    """
+    text = str(workers or "").strip().lower()
+    if not text:
+        return 0
+    if text in ("auto", "logical"):
+        return None
+    try:
+        count = int(float(text))
+    except ValueError:
+        raise SystemExit(f"错误：并行数必须是整数或 auto，当前值：{workers!r}") from None
+    if count < 0:
+        raise SystemExit(f"错误：并行数不能为负数（0 表示不并行），当前值：{workers!r}")
+    # 1 与 0 等价于串行，统一成 0 免得到处判两个值
+    return count if count > 1 else 0
+
+
 def _warn_if_xdist_missing(interpreter: list, project_root: str = None, env: dict = None) -> None:
     """并行执行依赖 pytest-xdist：**实际跑 pytest 的那个解释器**里没有时给出提示。
 
@@ -222,13 +245,11 @@ def cmd_run(args) -> int:
     workers = cli_workers if cli_workers is not None else config.run.parallel
     dist = cli_dist or (config.run.parallel_dist or "load")
     parallel_args = []
-    try:
-        worker_count = int(workers or 0)
-    except (TypeError, ValueError):
-        raise SystemExit(f"错误：并行数必须是整数，当前值：{workers!r}")
-    if worker_count and worker_count != 1:
-        if worker_count < 0:
-            raise SystemExit("错误：并行数不能为负数（0 表示不并行）")
+    worker_count = _parse_worker_count(workers)
+    if worker_count is None:
+        # -n auto / -n logical：原样透传，由 xdist 按机器核数决定
+        parallel_args = ["-n", str(workers).strip().lower(), "--dist", str(dist)]
+    elif worker_count and worker_count != 1:
         parallel_args = ["-n", str(worker_count), "--dist", str(dist)]
 
     # 3. 环境：优先使用被测项目的独立 pipenv 虚拟环境（每项目一套依赖，
@@ -265,12 +286,13 @@ def cmd_run(args) -> int:
             "no:playwright",
         ] + parallel_args + pytest_args
 
-    if worker_count and worker_count != 1:
+    if parallel_args:
         # 只有显式要求并行时才检查，避免普通运行被无谓拦下；
         # 必须用上面确定的解释器、传同一份 env、并在项目根下执行
         # （pipenv 按 cwd 找 Pipfile，在别处会新建空环境从而误报缺 xdist）
         _warn_if_xdist_missing(interpreter, project_root, env)
-        print(f"并行执行：{worker_count} 个 worker（分配方式 {dist}）")
+        workers_label = "auto" if worker_count is None else worker_count
+        print(f"并行执行：{workers_label} 个 worker（分配方式 {dist}）")
 
     print(f"执行测试项目：{project_root}")
     result = subprocess.run(cmd, cwd=project_root, env=env)
@@ -278,14 +300,22 @@ def cmd_run(args) -> int:
 
 
 def _project_venv_path(project_root: str) -> str | None:
-    """查询被测项目的 pipenv 虚拟环境路径（项目根需有 Pipfile；未创建返回 None）"""
+    """查询被测项目的 pipenv 虚拟环境路径（项目根需有 Pipfile；未创建返回 None）
+
+    必须显式带 ``PIPENV_IGNORE_VIRTUALENVS=1``：当前 shell 若激活了别的项目的
+    虚拟环境，pipenv 会把它当成「本项目的环境」直接返回——于是 A 项目的环境被
+    当成 B 项目的，`pipenv run` 又因 IGNORE 标志新建一个空环境，测试报
+    ``No module named pytest``。探测本身要问「这个项目自己的环境建了没」。
+    """
     pipenv = shutil.which("pipenv")
     if not pipenv:
         return None
     if not os.path.exists(os.path.join(project_root, "Pipfile")):
         return None
+    env = os.environ.copy()
+    env["PIPENV_IGNORE_VIRTUALENVS"] = "1"
     r = subprocess.run(
-        [pipenv, "--venv"], cwd=project_root, capture_output=True, text=True
+        [pipenv, "--venv"], cwd=project_root, capture_output=True, text=True, env=env
     )
     if r.returncode != 0:
         return None
@@ -303,6 +333,14 @@ def cmd_shell(args) -> int:
     if not os.path.isdir(project_root):
         raise SystemExit(f"错误：项目目录不存在：{project_root}")
     pipenv = shutil.which("pipenv")
+    if not pipenv:
+        # 没有 pipenv 时后面 subprocess 会拿到 None 直接 TypeError；
+        # 先给出可执行的修复命令，不要在用户目录里留下半成品环境
+        raise SystemExit(
+            "错误：未检测到 pipenv，无法创建/进入项目虚拟环境。\n"
+            "  安装：python -m pip install pipenv\n"
+            "  或用环境变量 JUSTGO_SKIP_PROJECT_VENV=1 让 run 直接使用当前解释器"
+        )
     pipfile_path = os.path.join(project_root, "Pipfile")
     if not os.path.exists(pipfile_path):
         # 旧项目无 Pipfile：自动生成项目级依赖清单（just-go 包含全部运行依赖）
@@ -671,12 +709,18 @@ def cmd_install(args) -> int:
         "allure": [("allure", lambda: _install_allure(version))],
         "record": [("record", lambda: _install_record(version))],
     }
+    failed = []
     for name, fn in steps[comp]:
         print(f"\n---------- 组件：{name} ----------")
-        fn()
+        # 任一组件失败都要体现在退出码上：旧实现无条件返回 0，脚本/CI 里
+        # 「install 成功」和「三步全失败」看起来一模一样
+        if fn() != 0:
+            failed.append(name)
+    if failed:
+        print(f"\n安装未完成：{', '.join(failed)}（详见上面的输出）")
+        return 1
     print("\n安装检查完成。浏览器安装后即可运行：just-go run <项目>")
     return 0
-
 
 # ---------------------------------------------------------------------------
 # just-go init：初始化测试项目骨架

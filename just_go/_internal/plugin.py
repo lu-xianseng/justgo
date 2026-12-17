@@ -106,11 +106,14 @@ def pytest_runtest_teardown(item, nextitem):
 def pytest_sessionstart(session):
     """在测试会话开始时加载所有标记数据。
 
-    并行时主进程已完成收集（含 tag 校验与筛选），worker 再加载一遍既浪费、
-    也会让「缺失 tag 的用例」在 worker 侧被重复过滤；这里只在主进程加载。
-
-    同时在这里做浏览器预检：这是 conftest 已导入（browser_path 可能在其中被赋值）
+    浏览器预检也在这里做：这是 conftest 已导入（browser_path 可能在其中被赋值）
     而用例尚未开始的唯一位置。配错路径时直接退出，不要每条用例各抛一次。
+
+    tag 数据**每个进程都要加载**（包含 xdist worker）。xdist 下收集与
+    pytest_collection_modifyitems 都在 worker 里执行，主进程根本不进那个 hook：
+    旧实现在 worker 里提前 return，导致 worker 的 TEST_TAGS_CACHE 恒为空，
+    「跳过原因」与 --tag 筛选在并行时整体失效（配了并行就跑了全部用例）。
+    CSV 体积很小，每个 worker 读一遍的代价远低于筛错用例的代价。
     """
     try:
         _require_browser_path()
@@ -120,8 +123,6 @@ def pytest_sessionstart(session):
         # 会在结束时再打印一次异常摘要，所以消息只走日志）。
         logger.error(str(exc))
         pytest.exit("浏览器配置不可用，已终止本次运行", returncode=pytest.ExitCode.USAGE_ERROR)
-    if worker_id():
-        return
     logger.info("开始加载测试用例标记数据...")
     parse_tag.load_all_test_tags(session)
 
@@ -632,8 +633,11 @@ def _page_setup() -> dict:
         "headless": not config.run.show_browser,
         "slow_mo": _parse_slow_mo(config.run.slow_time),
     }
-    if config.framework.browser_path:
-        launch_setup["executable_path"] = config.framework.browser_path
+    browser_exe = _browser_executable()
+    if browser_exe:
+        # 必须用与预检同一个函数解析出来的路径：直接把配置原文交给 Playwright，
+        # 带 %VAR% / ~ 的写法预检能过、每条用例 launch 时却报 executable doesn't exist。
+        launch_setup["executable_path"] = browser_exe
 
     context_setup = {
         "bypass_csp": True,
@@ -809,6 +813,22 @@ def _find_browser_candidates() -> list:
     return found
 
 
+def _resolve_browser_path(configured: str) -> str:
+    """把配置里的浏览器路径转成真实可用路径（``~`` 与 ``%VAR%`` / ``$VAR`` 都展开）。
+
+    预检与真正 launch 必须共用它：两处各写一份展开逻辑时，预检通过而
+    ``executable_path`` 仍是 ``%CHROME%`` / ``~\\chrome.exe`` 字面量，
+    又回到「每条用例 setup 各报一次」的老问题。
+    """
+    return _expand_env(os.path.expanduser(str(configured).strip()))
+
+
+def _browser_executable() -> str:
+    """配置的浏览器可执行文件路径；未配置时返回空串（用 Playwright 自带浏览器）"""
+    configured = (getattr(config.framework, "browser_path", "") or "").strip()
+    return _resolve_browser_path(configured) if configured else ""
+
+
 def _require_browser_path() -> None:
     """浏览器预检：config.framework.browser_path 配了却不存在时，开跑前就退出。
 
@@ -821,7 +841,7 @@ def _require_browser_path() -> None:
     configured = (getattr(config.framework, "browser_path", "") or "").strip()
     if not configured:
         return  # 用 Playwright 自带浏览器
-    path = _expand_env(os.path.expanduser(configured))
+    path = _resolve_browser_path(configured)
     if os.path.isfile(path):
         return
 

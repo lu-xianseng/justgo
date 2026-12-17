@@ -23,6 +23,7 @@ import json as _json
 import mimetypes
 import os
 import time
+from collections.abc import Mapping
 
 try:
     from playwright.async_api import APIRequestContext as AsyncAPIRequestContext
@@ -71,16 +72,90 @@ def _resolve_base_url(base_url):
     return (base_url or "").rstrip("/")
 
 
+class CaseInsensitiveDict(Mapping):
+    """只读的大小写不敏感映射（响应头用）。
+
+    与 requests.structures.CaseInsensitiveDict 的读语义一致；键值原样保留，
+    查找时统一小写比较，`"Content-Type" in resp.headers` 与下标访问都能用。
+    """
+
+    def __init__(self, data=None):
+        self._store = {}
+        for key, value in dict(data or {}).items():
+            self._store[str(key).lower()] = (key, value)
+
+    def __getitem__(self, key):
+        return self._store[str(key).lower()][1]
+
+    def __iter__(self):
+        return (key for key, _ in self._store.values())
+
+    def __len__(self):
+        return len(self._store)
+
+    def __contains__(self, key):
+        return str(key).lower() in self._store
+
+    def get(self, key, default=None):
+        item = self._store.get(str(key).lower())
+        return item[1] if item else default
+
+    def __repr__(self):
+        return f"{type(self).__name__}({dict(self.items())!r})"
+
+
+def _origin_of(url):
+    """URL 的「协议 + 主机 + 端口」部分（比较同源用，忽略路径与结尾斜杠）
+
+    默认端口要归一化：``http://h:80`` 与 ``http://h`` 是同一个源，
+    否则 base_url 带默认端口时抓不到鉴权头（表现为接口一直 401）。
+    """
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(str(url or ""))
+    if not parts.scheme or not parts.netloc:
+        return ""
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:  # 端口非法（如 ":abc"）时按原样比较，不抛异常
+        return f"{scheme}://{parts.netloc.lower()}"
+    default = {"http": 80, "https": 443}.get(scheme)
+    if port is not None and port == default:
+        port = None
+    return f"{scheme}://{host}" + (f":{port}" if port is not None else "")
+
+
+def _same_origin(url, base):
+    """url 是否与 base 同源。
+
+    不能用 ``url.startswith(base)``：base=http://10.1.1.1 时，
+    http://10.1.1.10 也会命中，别的服务的鉴权头会被抓进本服务的请求里
+    （轻则 401，重则把 A 系统的 token 发给 B 系统）。
+    """
+    origin = _origin_of(url)
+    base_origin = _origin_of(base)
+    if not base_origin:
+        return False
+    return origin == base_origin
+
+
 def _to_millis(seconds):
     """秒 → 毫秒。Playwright 的超时单位是毫秒，直接用秒会被当成 30ms 立刻超时。
 
     0 原样保留：Playwright 里 `timeout=0` 表示不超时，改成 1ms 会让调用方
     本想「关闭超时」的请求立刻失败。
+
+    很小的正数（如 0.0005）必须向上取整到 1ms：先 int() 截断会得到 0，
+    在 Playwright 里正好是「不超时」，语义完全反了。
     """
     if seconds is None:
         return None
-    millis = int(float(seconds) * 1000)
-    return millis if millis <= 0 else max(1, millis)
+    value = float(seconds)
+    if value == 0:
+        return 0  # 显式关闭超时
+    return max(1, int(value * 1000))
 
 
 def _join_url(base_url, path):
@@ -97,6 +172,32 @@ def _join_url(base_url, path):
             "或调用 page.api.set_base_url(...)"
         )
     return f"{base_url}/{str(path).lstrip('/')}"
+
+
+def _merge_params(url, params):
+    """把 params 拼进 URL 查询串。
+
+    不用 Playwright 的 ``params=``：它只接受 dict / str，传 ``[("a", 1), ("a", 2)]``
+    这种 requests 写法会被静默丢掉，请求一个查询参数都不带（文档承诺的写法失效）。
+    这里统一用 urlencode，dict / 二元组序列 / 字符串都支持，语义同 requests。
+    """
+    if not params:
+        return url
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    if isinstance(params, str):
+        query = params.lstrip("?")
+    else:
+        try:
+            query = urlencode(list(params.items()) if isinstance(params, Mapping) else list(params), doseq=True)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f"params 需要 dict、二元组序列或字符串，收到 {params!r}") from exc
+    if not query:
+        return url
+    parts = urlsplit(str(url))
+    existing = parse_qsl(parts.query, keep_blank_values=True)
+    merged = existing + parse_qsl(query, keep_blank_values=True)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(merged, doseq=True), parts.fragment))
 
 
 def _build_payload(data, json, files=None):
@@ -212,7 +313,12 @@ class ApiResponse:
 
     @property
     def headers(self):
-        return dict(self.raw.headers)
+        """响应头（大小写不敏感，与 requests.Response.headers 对齐）
+
+        Playwright 返回的键全部是小写；用例按 ``resp.headers["Content-Type"]``
+        取值会 KeyError，从 requests 迁过来的代码会直接坏掉。
+        """
+        return CaseInsensitiveDict(self.raw.headers)
 
     @property
     def url(self):
@@ -289,15 +395,18 @@ class APIRequest:
                 Playwright 内置 max_retries，只重试网络层错误，不重试 5xx
             fail_on_status: 非 2xx 是否抛异常，默认 False（业务返回非 2xx 的接口不受影响）
         """
-        timeout = config.api.timeout if timeout is None else timeout
-        retry_times = config.api.retry_times if retry_times is None else retry_times
-        if int(retry_times) < 0:
+        if retry_times is not None and int(retry_times) < 0:
             raise ValueError(f"retry_times 不能为负数，收到 {retry_times}")
         self.context = context
         self.base_url = _resolve_base_url(base_url)
         self.headers = dict(headers or {})
-        self.timeout = timeout
-        self.retry_times = int(retry_times)
+        # 没显式指定时每次请求现读 config.api.*，用例里改完下一次请求就生效；
+        # 客户端通常在 fixture 里构造，构造时读死会让「conftest/用例里改超时」静默失效。
+        # 显式指定（构造参数或后续赋值）则以此为准，见下方 timeout / retry_times 属性。
+        self._timeout_explicit = timeout is not None
+        self._timeout_value = timeout
+        self._retry_explicit = retry_times is not None
+        self._retry_value = None if retry_times is None else int(retry_times)
         self.fail_on_status = fail_on_status
         # 构造时显式给了 headers 就视为用户指定，不再自动沿用页面鉴权
         self._auth_pinned = bool(self.headers)
@@ -311,6 +420,35 @@ class APIRequest:
     # ------------------------------------------------------------------
     # 配置
     # ------------------------------------------------------------------
+    @property
+    def timeout(self):
+        """超时秒数：显式设置过就用它，否则现读 config.api.timeout（默认 30）"""
+        return self._timeout_value if self._timeout_explicit else config.api.timeout
+
+    @timeout.setter
+    def timeout(self, seconds):
+        """直接赋值也视为显式配置（用例里 page.api.timeout = 60 应立即生效）"""
+        self._timeout_value = seconds
+        self._timeout_explicit = seconds is not None
+
+    @property
+    def retry_times(self):
+        """重试次数：显式设置过就用它，否则现读 config.api.retry_times"""
+        return self._retry_value if self._retry_explicit else int(config.api.retry_times)
+
+    @retry_times.setter
+    def retry_times(self, times):
+        self._retry_value = None if times is None else int(times)
+        self._retry_explicit = times is not None
+
+    def _effective_timeout(self, timeout=None):
+        """本次请求的超时秒数：调用参数 > 显式实例配置 > config.api.timeout（现读）"""
+        return self.timeout if timeout is None else timeout
+
+    def _effective_retries(self):
+        """本次请求的重试次数：显式实例配置 > config.api.retry_times（现读）"""
+        return int(self.retry_times)
+
     def set_base_url(self, base_url):
         """切换接口基址（如多环境切换）"""
         self.base_url = (base_url or "").rstrip("/")
@@ -347,7 +485,7 @@ class APIRequest:
         def _on_request(request):
             if self._auth_pinned:
                 return
-            if base and not request.url.startswith(base):
+            if base and not _same_origin(request.url, base):
                 return
             for name, value in request.headers.items():
                 if name.lower() in keys:
@@ -419,21 +557,21 @@ class APIRequest:
         {"file": "/path/a.txt"} 或 {"file": b"..."}，内部转成 Playwright 的 multipart。
         """
         full_url = _join_url(self.base_url, url)
+        full_url = _merge_params(full_url, params)
         merged_headers = dict(self.headers)
         payload, extra_headers = _build_payload(data, json, files)
         merged_headers.update(extra_headers)
         merged_headers.update(headers or {})
         fail = self.fail_on_status if fail_on_status is None else fail_on_status
-        millis = _to_millis(self.timeout if timeout is None else timeout)
+        millis = _to_millis(self._effective_timeout(timeout))
 
         started = time.monotonic()
-        kwargs.setdefault("max_retries", self.retry_times)
+        kwargs.setdefault("max_retries", self._effective_retries())
         try:
             raw = self.context.fetch(
                 full_url,
                 method=str(method).upper(),
                 headers=merged_headers or None,
-                params=params,
                 timeout=millis,
                 fail_on_status_code=fail,
                 **payload,
@@ -503,7 +641,12 @@ class AsyncApiResponse:
 
     @property
     def headers(self):
-        return dict(self.raw.headers)
+        """响应头（大小写不敏感，与 requests.Response.headers 对齐）
+
+        Playwright 返回的键全部是小写；用例按 ``resp.headers["Content-Type"]``
+        取值会 KeyError，从 requests 迁过来的代码会直接坏掉。
+        """
+        return CaseInsensitiveDict(self.raw.headers)
 
     @property
     def url(self):
@@ -560,21 +703,53 @@ class AsyncAPIRequest:
         retry_times: int = None,
         fail_on_status: bool = False,
     ):
-        timeout = config.api.timeout if timeout is None else timeout
-        retry_times = config.api.retry_times if retry_times is None else retry_times
-        if int(retry_times) < 0:
+        if retry_times is not None and int(retry_times) < 0:
             raise ValueError(f"retry_times 不能为负数，收到 {retry_times}")
         self.context = context
         self.base_url = _resolve_base_url(base_url)
         self.headers = dict(headers or {})
-        self.timeout = timeout
-        self.retry_times = int(retry_times)
+        # 没显式指定时每次请求现读 config.api.*，用例里改完下一次请求就生效；
+        # 客户端通常在 fixture 里构造，构造时读死会让「conftest/用例里改超时」静默失效。
+        # 显式指定（构造参数或后续赋值）则以此为准，见下方 timeout / retry_times 属性。
+        self._timeout_explicit = timeout is not None
+        self._timeout_value = timeout
+        self._retry_explicit = retry_times is not None
+        self._retry_value = None if retry_times is None else int(retry_times)
         self.fail_on_status = fail_on_status
         self._auth_pinned = bool(self.headers)
         self._auth_captured = False
         self._auth_handler = None
         self._auth_page = None
         self._auth_context = None
+
+    @property
+    def timeout(self):
+        """超时秒数：显式设置过就用它，否则现读 config.api.timeout（默认 30）"""
+        return self._timeout_value if self._timeout_explicit else config.api.timeout
+
+    @timeout.setter
+    def timeout(self, seconds):
+        """直接赋值也视为显式配置（用例里 page.api.timeout = 60 应立即生效）"""
+        self._timeout_value = seconds
+        self._timeout_explicit = seconds is not None
+
+    @property
+    def retry_times(self):
+        """重试次数：显式设置过就用它，否则现读 config.api.retry_times"""
+        return self._retry_value if self._retry_explicit else int(config.api.retry_times)
+
+    @retry_times.setter
+    def retry_times(self, times):
+        self._retry_value = None if times is None else int(times)
+        self._retry_explicit = times is not None
+
+    def _effective_timeout(self, timeout=None):
+        """本次请求的超时秒数：调用参数 > 显式实例配置 > config.api.timeout（现读）"""
+        return self.timeout if timeout is None else timeout
+
+    def _effective_retries(self):
+        """本次请求的重试次数：显式实例配置 > config.api.retry_times（现读）"""
+        return int(self.retry_times)
 
     def set_base_url(self, base_url):
         """切换接口基址"""
@@ -604,7 +779,7 @@ class AsyncAPIRequest:
         def _on_request(request):
             if self._auth_pinned:
                 return
-            if base and not request.url.startswith(base):
+            if base and not _same_origin(request.url, base):
                 return
             for name, value in request.headers.items():
                 if name.lower() in keys:
@@ -657,21 +832,21 @@ class AsyncAPIRequest:
     ):
         """发送异步请求，返回 AsyncApiResponse（files 语义同同步版）"""
         full_url = _join_url(self.base_url, url)
+        full_url = _merge_params(full_url, params)
         merged_headers = dict(self.headers)
         payload, extra_headers = _build_payload(data, json, files)
         merged_headers.update(extra_headers)
         merged_headers.update(headers or {})
         fail = self.fail_on_status if fail_on_status is None else fail_on_status
-        millis = _to_millis(self.timeout if timeout is None else timeout)
+        millis = _to_millis(self._effective_timeout(timeout))
 
         started = time.monotonic()
-        kwargs.setdefault("max_retries", self.retry_times)
+        kwargs.setdefault("max_retries", self._effective_retries())
         try:
             raw = await self.context.fetch(
                 full_url,
                 method=str(method).upper(),
                 headers=merged_headers or None,
-                params=params,
                 timeout=millis,
                 fail_on_status_code=fail,
                 **payload,

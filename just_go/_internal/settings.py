@@ -32,6 +32,8 @@ import sys
 from configparser import ConfigParser, SectionProxy
 from typing import Any, Dict, Optional, Tuple
 
+from just_go._internal.errors import ConfigError
+
 # 阶段常量
 STARTUP = "startup"
 RUNTIME = "runtime"
@@ -156,15 +158,27 @@ def option_phase(section: str, option: str) -> Optional[str]:
 
 
 def _convert(value: Any, kind: str) -> Any:
-    """按 CONFIG_SPEC 声明的类型转换缓存值。"""
+    """按 CONFIG_SPEC 声明的类型转换缓存值。
+
+    数字项留空（``parallel =``）表示「没配」，回落成框架默认值——这是配置文件里
+    很自然的写法（其它项文档就写着「留空」），不能让它在 import 阶段抛
+    ``ValueError``，那会让整个进程连 ``just-go -h`` 都起不来。
+    """
     if kind == "bool":
         if isinstance(value, bool):
             return value
         return str(value).strip().lower() in ("true", "1", "yes", "on")
-    if kind == "int":
-        return int(float(str(value).strip()))
-    if kind == "float":
-        return float(str(value).strip())
+    if kind in ("int", "float"):
+        text = str(value).strip()
+        if not text:
+            # 留空 = 没配：退回 0 / 0.0（等价于关闭该项），不要炸掉整个进程
+            return 0 if kind == "int" else 0.0
+        try:
+            return int(float(text)) if kind == "int" else float(text)
+        except ValueError:
+            raise ConfigError(
+                f"配置项需要{'整数' if kind == 'int' else '数字'}，当前值：{value!r}"
+            ) from None
     return value
 
 
@@ -217,11 +231,14 @@ class SectionWrapper:
     def _parse_and_cache(self, option: str) -> None:
         """解析配置值并缓存结果（按 CONFIG_SPEC 声明类型转换）"""
         spec = CONFIG_SPEC.get((self._name, option))
-        self._cache[option] = (
-            _convert(self._section[option], spec[0])
-            if spec
-            else self._section[option]
-        )
+        if not spec:
+            self._cache[option] = self._section[option]
+            return
+        try:
+            self._cache[option] = _convert(self._section[option], spec[0])
+        except ConfigError as exc:
+            # 补上节/项名：只说「需要整数」定位不到是哪一行配错了
+            raise ConfigError(f"[{self._name}] {option}：{exc}") from None
 
     def __getattr__(self, name: str) -> Any:
         """获取配置值，支持属性式访问"""
@@ -312,7 +329,25 @@ FRAMEWORK_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 测试项目根目录：运行时通过 CLI 指定（环境变量 JUSTGO_PROJECT_ROOT 优先，否则取当前工作目录）
 ROOTDIR = os.environ.get("JUSTGO_PROJECT_ROOT") or os.getcwd()
 
-config_parser = ConfigParser()
+
+def _new_parser() -> ConfigParser:
+    """构造读取 config.ini 用的解析器。
+
+    两处非默认行为，都为了避免「配置文件里一句正常的话让整个进程起不来」：
+
+    - ``interpolation=None``：默认插值器把每个 ``%`` 都当成语法（``%(name)s``），
+      于是 ``browser_path = %LOCALAPPDATA%\\...``、``report_name = 覆盖率 90%``
+      在读文件时就抛 InterpolationSyntaxError——`just-go -h` 都跑不起来。
+      框架没有任何配置项用到插值语法，关掉它才能让 ``%VAR%`` 路径写进配置。
+      ``%VAR%`` 的展开由 plugin._expand_env 负责，与解析器无关。
+    - ``inline_comment_prefixes``：``parallel = 6 ; 并行数`` 这类行内注释若不剥离，
+      值会变成 ``"6 ; 并行数"``，数字项解析失败。ConfigParser 只在前缀前面有
+      空白时才剥离，``a;b``、URL 里的 ``#frag`` 不会被误伤。
+    """
+    return ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+
+
+config_parser = _new_parser()
 config_path = os.path.join(FRAMEWORK_ROOT, "configs", "config.ini")
 # 先读框架默认配置，再用测试项目根下的 config.ini 叠加（后读的覆盖同名项）。
 # 用户装的是 site-packages 里的框架，改不了也不该改框架自带配置，
@@ -340,10 +375,13 @@ def reload_config_for_project(project_root: str) -> str:
     就地更新而不是换新对象：各模块都是用 `from ... import config` 绑定的，替换
     模块级变量对已导入的引用无效，只有改同一个对象才能让所有使用方看到新值。
     代码里已赋值（conftest）的项保留，不被文件覆盖。
+
+    旧项目独有的节/项会被移除：否则从 A 目录（有 ``[custom]``）切到 B 项目时，
+    A 的自定义配置会残留，表现为「B 项目读到了不属于它的配置」。
     """
     global PROJECT_CONFIG_PATH
 
-    parser = ConfigParser()
+    parser = _new_parser()
     parser.read(filenames=config_path, encoding="utf-8")
     target = os.path.join(project_root, "config.ini")
     loaded = target if os.path.isfile(target) else ""
@@ -351,6 +389,10 @@ def reload_config_for_project(project_root: str) -> str:
         parser.read(filenames=loaded, encoding="utf-8")
 
     fresh = ConfigWrapper(parser)
+    # 换掉的节从配置对象里删掉，避免旧项目的自定义节残留
+    for sec_name in list(config._sections):
+        if sec_name not in fresh._sections:
+            del config._sections[sec_name]
     for sec_name, fresh_section in fresh._sections.items():
         old_section = config._sections.get(sec_name)
         if old_section is None:
@@ -586,18 +628,29 @@ def is_parallel() -> bool:
 
     只看环境变量不够——主进程没有 PYTEST_XDIST_WORKER，但它的命令行里带着 -n，
     录屏冲突、报告收敛这类判断都发生在主进程的 pytest_configure 里。
+
+    取值可以是 ``auto`` / ``logical``（xdist 原生写法），按「并行」处理。
     """
     if worker_id():
         return True
 
     for index, arg in enumerate(sys.argv):
         if arg in ("-n", "--numprocesses"):
-            return index + 1 < len(sys.argv) and sys.argv[index + 1] not in ("0", "1")
+            if index + 1 >= len(sys.argv):
+                return False
+            return _worker_arg_is_parallel(sys.argv[index + 1])
         if arg.startswith(("-n", "--numprocesses=")):
             value = arg.split("=", 1)[1] if "=" in arg else arg[2:]
-            if value.isdigit():
-                return int(value) not in (0, 1)
+            return _worker_arg_is_parallel(value)
     return False
+
+
+def _worker_arg_is_parallel(value: str) -> bool:
+    """-n 的取值是否意味着「真的并行」（0 / 1 不并行）"""
+    text = str(value or "").strip().lower()
+    if text in ("auto", "logical"):
+        return True
+    return text.isdigit() and int(text) not in (0, 1)
 
 
 def worker_temp_dir(base: str) -> str:

@@ -8,6 +8,79 @@ from just_go._internal.settings import ConfigWrapper
 from just_go.config import config
 
 
+class TestParserRobustness:
+    """配置文件的常见写法不能让进程起不来（% 与留空/行内注释）"""
+
+    def _load(self, tmp_path, text):
+        from just_go._internal import settings
+
+        (tmp_path / "config.ini").write_text(text, encoding="utf-8")
+        settings.reload_config_for_project(str(tmp_path))
+        return settings
+
+    def test_percent_in_value_does_not_break_parsing(self, tmp_path):
+        r"""browser_path = %LOCALAPPDATA%\... 与 report_name = 覆盖率 90% 都含 %
+
+        默认 ConfigParser 带插值器，会把 % 当语法在**读文件时**抛
+        InterpolationSyntaxError，连 just-go -h 都起不来。
+        """
+        configured = r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
+        text = (
+            "[framework]"
+            "\n" + f"browser_path = {configured}"
+            "\n" "report_name = 覆盖率 90%"
+            "\n"
+        )
+        settings = self._load(tmp_path, text)
+        try:
+            assert settings.config.framework.browser_path == configured
+            assert settings.config.framework.report_name == "覆盖率 90%"
+        finally:
+            settings.reload_config_for_project(os.getcwd())
+
+    def test_empty_numeric_value_falls_back_to_zero(self, tmp_path):
+        """parallel = （留空）表示没配，不能 ValueError 把整个进程打掉"""
+        settings = self._load(tmp_path, "[run]" "\n" "parallel =" "\n")
+        try:
+            assert settings.config.run.parallel == 0
+        finally:
+            settings.reload_config_for_project(os.getcwd())
+
+    def test_inline_comment_is_stripped(self, tmp_path):
+        """parallel = 6 ; 并行数 —— 行内注释不能让数字解析失败"""
+        text = "[run]" "\n" "parallel = 6 ; 并行数" "\n" "parallel_dist = load  # 分配方式" "\n"
+        settings = self._load(tmp_path, text)
+        try:
+            assert settings.config.run.parallel == 6
+            assert settings.config.run.parallel_dist == "load"
+        finally:
+            settings.reload_config_for_project(os.getcwd())
+
+    def test_semicolon_inside_value_is_not_a_comment(self, tmp_path):
+        """a;b 这种没有前置空白的写法不受行内注释影响"""
+        settings = self._load(tmp_path, "[framework]" "\n" "report_name = a;b#c" "\n")
+        try:
+            assert settings.config.framework.report_name == "a;b#c"
+        finally:
+            settings.reload_config_for_project(os.getcwd())
+
+    def test_stale_custom_section_is_dropped_on_reload(self, tmp_path):
+        """从含 [custom] 的目录切到别的项目时，旧自定义节不能残留"""
+        from just_go._internal import settings
+
+        (tmp_path / "config.ini").write_text("[custom]" "\n" "key = from-A" "\n", encoding="utf-8")
+        settings.reload_config_for_project(str(tmp_path))
+        assert settings.config.has_section("custom")
+
+        other = tmp_path / "other"
+        other.mkdir()
+        try:
+            settings.reload_config_for_project(str(other))
+            assert not settings.config.has_section("custom")
+        finally:
+            settings.reload_config_for_project(os.getcwd())
+
+
 def make_config(text: str):
     from configparser import ConfigParser
 

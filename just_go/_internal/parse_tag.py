@@ -95,7 +95,8 @@ class ParseTag:
         return csv_files
 
     def load_all_test_tags(self, session) -> None:
-        """加载所有测试用例的标记数据到缓存"""
+        """加载所有测试用例的标记数据到缓存（每次会话重新加载，不沿用上一轮的）"""
+        self.TEST_TAGS_CACHE.clear()
         csv_files = self.find_all_csv_files(ROOTDIR)
         for csv_path in csv_files:
             try:

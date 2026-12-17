@@ -36,6 +36,45 @@ F = TypeVar("F", bound=Callable[..., Any])
 __all__ = ["SyncWebUI", "AsyncWebUI"]
 
 
+def _rebind_pages(owner, old_page, new_page, visited=None) -> None:
+    """把 owner 及其（递归的）子对象里仍指向 old_page 的 ``.page`` 改绑到 new_page。
+
+    覆盖三种形态：
+    - 子对象本身持有 ``.page``（页面对象，如 ``LoginPage(self.page)``）；
+    - 子对象是页面对象（SyncWebUI/AsyncWebUI 子类），交给它自己递归；
+    - 子对象是纯组件（不是页面对象，但内部还嵌着持有 page 的成员）。
+    ``visited`` 按 id 去重，避免循环引用导致无限递归。
+    """
+    if old_page is None or new_page is None or old_page is new_page:
+        return
+    if visited is None:
+        visited = set()
+    if id(owner) in visited:
+        return
+    visited.add(id(owner))
+    _rewrite_pages(owner, old_page, new_page, visited)
+
+
+def _rewrite_pages(obj, old_page, new_page, visited) -> None:
+    """遍历 obj 的属性；命中 ``page is old_page`` 的成员改绑，并继续递归。"""
+    try:
+        members = list(vars(obj).items())
+    except TypeError:  # 没有 __dict__（slots / 内建包装）
+        return
+    for name, member in members:
+        if name == "page" or member is None:
+            continue
+        # 内建类型（int/str/dict/list/模块…）不会有 .page，也不该被递归
+        if type(member).__module__ == "builtins":
+            continue
+        try:
+            if getattr(member, "page", None) is old_page:
+                setattr(member, "page", new_page)
+        except Exception:  # noqa: BLE001  只读属性或取属性抛异常：跳过这一项
+            continue
+        _rebind_pages(member, old_page, new_page, visited)
+
+
 # ======================================================================
 # 同步版（对应 playwright.sync_api）
 # ======================================================================
@@ -45,6 +84,11 @@ class SyncWebUI:
     def __init__(self, page: Page, only_keep_one: bool = False):
         self.page: Page = page
         self.__api = None
+        # 接口客户端当前绑定的 context / page：用来判断切标签后要不要重建，
+        # 不能依赖 APIRequest._auth_context——手工构造的 APIRequest 从不 bind_auth，
+        # 那个字段恒为 None，会把用户的 自定义 base_url/headers 每次切标签都冲掉。
+        self.__api_context = None
+        self.__api_page = None
         self._init_api()
         pages = self.page.context.pages
         if only_keep_one:
@@ -68,8 +112,12 @@ class SyncWebUI:
         except Exception as exc:  # noqa: BLE001  预绑定失败不应影响用例执行
             logger.debug(f"page.api 预绑定鉴权监听失败，改为按需创建：{exc}")
             self.__api = None
+            self.__api_context = None
+            self.__api_page = None
             return
         self.__api = api
+        self.__api_context = self.page.context
+        self.__api_page = self.page
 
     # ------------------------------------------------------------------
     # 接口客户端
@@ -89,13 +137,30 @@ class SyncWebUI:
         if self.__api is None:
             self.__api = APIRequest(self.page.context.request)
             # 自动沿用页面业务请求里的鉴权头：token 型鉴权的项目（cookie 为空）
-            # 不必再在 conftest 里手工抓 token 再注入
-            self.__api.bind_auth(self.page.context)
+            # 不必再在 conftest 里手工抓 token 再注入。
+            # 必须传 page=：wait_auth 要靠 page.wait_for_timeout 推动 Playwright
+            # 派发 request 事件，缺了它只能 sleep，永远等不到鉴权头。
+            self.__api.bind_auth(self.page.context, page=self.page)
+            self.__api_context = self.page.context
+            self.__api_page = self.page
         return self.__api
 
     @api.setter
     def api(self, value):
         self.__api = value
+        # 用户替换的客户端同样记录归属：切标签时据此判断是否真的换了 context
+        self.__api_context = getattr(value, "_auth_context", None)
+        self.__api_page = getattr(value, "_auth_page", None)
+        if self.__api_context is None:
+            # 手工构造的 APIRequest 没有绑定监听，补一个：否则 wait_auth 与
+            # 「自动沿用鉴权头」对它都不生效，切标签时还会被误判成「需要重建」
+            try:
+                value.bind_auth(self.page.context, page=self.page)
+            except Exception as exc:  # noqa: BLE001  绑不上不影响调用方使用
+                logger.debug(f"page.api 替换后绑定鉴权监听失败：{exc}")
+                return
+            self.__api_context = self.page.context
+            self.__api_page = self.page
 
     def refresh_api(self):
         """重建接口客户端（page 被换到另一个 context 后调用，保留自定义配置请自行迁移）"""
@@ -103,7 +168,10 @@ class SyncWebUI:
             # 旧实例的 request 监听还挂在原 context 上，不注销会一直累积
             self.__api.unbind_auth()
         self.__api = APIRequest(self.page.context.request)
-        self.__api.bind_auth(self.page.context)
+        # 传 page=，wait_auth 才能推动事件派发
+        self.__api.bind_auth(self.page.context, page=self.page)
+        self.__api_context = self.page.context
+        self.__api_page = self.page
         return self.__api
 
     def ensure_api(self):
@@ -111,11 +179,24 @@ class SyncWebUI:
 
         切标签（switch_to_latest_tab）通常仍在同一 context，盲目 refresh_api
         会把已经抓到的鉴权头丢掉，紧接着调接口就会 401。
+
+        判断依据是**本对象的记录**（构造/替换/重建时写入），不是客户端内部的
+        _auth_context：用户按文档用 `page.api = APIRequest(...)` 替换客户端时，
+        那个字段是 None，旧实现因此每次切标签都把他自定义的 base_url / headers 冲掉。
         """
         if self.__api is not None:
-            bound = getattr(self.__api, "_auth_context", None)
-            if bound is self.page.context:
+            if self.__api_context is self.page.context:
+                # 同一 context 内切了标签页：只更新 wait_auth 用的 page，
+                # 不动已抓到的鉴权头与自定义配置
+                self.__api_page = self.page
+                if getattr(self.__api, "_auth_page", None) is not None:
+                    self.__api._auth_page = self.page
                 return self.__api
+            # context 真的换了：只重建本框架创建的客户端。用户替换的客户端
+            # （没有归属记录）保留其自定义 base_url / headers，不擅自重建。
+            if self.__api_context is not None:
+                return self.refresh_api()
+            return self.__api
         return self.refresh_api()
 
     # ------------------------------------------------------------------
@@ -161,12 +242,16 @@ class SyncWebUI:
 
                 obj = args[0]
                 obj._justgo_response = None
-                obj.page.on("response", response_handler)
+                # 记住注册监听的 page：被测方法内部可能 switch_to_latest_tab，
+                # finally 里若从 obj.page 重新读，会去新 page 上移除（空转），
+                # 旧 page 的监听则永久残留。
+                listened_page = obj.page
+                listened_page.on("response", response_handler)
                 try:
                     func(*args, **kwargs)
-                    obj.page.wait_for_load_state("domcontentloaded")
+                    listened_page.wait_for_load_state("domcontentloaded")
                 finally:
-                    obj.page.remove_listener("response", response_handler)
+                    listened_page.remove_listener("response", response_handler)
                     result = obj._justgo_response
                     obj._justgo_response = None
                 return result
@@ -174,6 +259,30 @@ class SyncWebUI:
             return wrapper
 
         return decorator
+
+    def _rebind_child_pages(self, old_page, new_page, visited=None) -> None:
+        """切标签页后，把挂在子页面对象上的 page 一起换到新页。
+
+        PageExport 在构造时把 page 交给各子页面对象（LoginPage(self.page)），
+        Element 的 native 取的是 ``self._owner.page``。只改页面对象自己的 page，
+        切标签后 ``page.login_page.xxx`` 仍操作旧标签页——用例不报错，只是静默
+        点到别的页面上去。这里递归遍历实例属性，把 ``.page`` 还指向旧页的对象统一改绑。
+
+        必须递归：页面对象常再包一层组件（``page.order_page.dialog``），只改一层的话
+        内层仍指向旧标签页。``visited`` 按对象身份去重，避免循环引用导致无限递归。
+        """
+        _rebind_pages(self, old_page, new_page, visited)
+
+    def switch_to_page(self, page) -> None:
+        """切换到指定标签页：换自己的 page，并同步重绑所有子页面对象。
+
+        切标签页请走这里（或模板里的 switch_to_latest_tab），不要直接给
+        ``self.page`` 赋值——后者不会通知子页面对象，元素动作会落在旧标签页上。
+        """
+        old_page = self.page
+        self.page = page
+        self._rebind_child_pages(old_page, page)
+        self.ensure_api()
 
     def create_new_instance(self, page=None, close_other_tabs=True):
         """创建新页面实例（通常用于新弹出的 tab）。Returns: (instance, page_obj)
@@ -269,6 +378,9 @@ class AsyncWebUI:
         若需关闭多余 tab，请在构造后调用 await close_other_tabs()。"""
         self.page: AsyncPage = page
         self.__api = None
+        # 同同步版：记录归属，用来判断切标签后要不要重建（理由见 SyncWebUI）
+        self.__api_context = None
+        self.__api_page = None
         self._init_api()
 
     def _init_api(self):
@@ -283,8 +395,12 @@ class AsyncWebUI:
         except Exception as exc:  # noqa: BLE001  预绑定失败不应影响用例执行
             logger.debug(f"page.api 预绑定鉴权监听失败，改为按需创建：{exc}")
             self.__api = None
+            self.__api_context = None
+            self.__api_page = None
             return
         self.__api = api
+        self.__api_context = self.page.context
+        self.__api_page = self.page
 
     # ------------------------------------------------------------------
     # 接口客户端
@@ -298,27 +414,48 @@ class AsyncWebUI:
         """
         if self.__api is None:
             self.__api = AsyncAPIRequest(self.page.context.request)
-            self.__api.bind_auth(self.page.context)
+            # 传 page=：wait_auth 靠它推动事件派发（理由同同步版）
+            self.__api.bind_auth(self.page.context, page=self.page)
+            self.__api_context = self.page.context
+            self.__api_page = self.page
         return self.__api
 
     @api.setter
     def api(self, value):
         self.__api = value
+        self.__api_context = getattr(value, "_auth_context", None)
+        self.__api_page = getattr(value, "_auth_page", None)
+        if self.__api_context is None:
+            try:
+                value.bind_auth(self.page.context, page=self.page)
+            except Exception as exc:  # noqa: BLE001  绑不上不影响调用方使用
+                logger.debug(f"page.api 替换后绑定鉴权监听失败：{exc}")
+                return
+            self.__api_context = self.page.context
+            self.__api_page = self.page
 
     def refresh_api(self):
         """重建异步接口客户端（page 被换到另一个 context 后调用）"""
         if self.__api is not None:
             self.__api.unbind_auth()
         self.__api = AsyncAPIRequest(self.page.context.request)
-        self.__api.bind_auth(self.page.context)
+        # 传 page=，wait_auth 才能推动事件派发（理由同同步版）
+        self.__api.bind_auth(self.page.context, page=self.page)
+        self.__api_context = self.page.context
+        self.__api_page = self.page
         return self.__api
 
     def ensure_api(self):
         """page 换了 context 才重建异步接口客户端（理由同同步版）"""
         if self.__api is not None:
-            bound = getattr(self.__api, "_auth_context", None)
-            if bound is self.page.context:
+            if self.__api_context is self.page.context:
+                self.__api_page = self.page
+                if getattr(self.__api, "_auth_page", None) is not None:
+                    self.__api._auth_page = self.page
                 return self.__api
+            if self.__api_context is not None:
+                return self.refresh_api()
+            return self.__api
         return self.refresh_api()
 
     # ------------------------------------------------------------------
@@ -376,6 +513,20 @@ class AsyncWebUI:
             return wrapper
 
         return decorator
+
+    def _rebind_child_pages(self, old_page, new_page) -> None:
+        """切标签页后把子页面对象的 page 一起换到新页（理由同同步版）"""
+        _rebind_pages(self, old_page, new_page)
+
+    def switch_to_page(self, page) -> None:
+        """切换到指定标签页：换自己的 page，并同步重绑所有子页面对象。
+
+        用法同同步版；切标签不要直接给 self.page 赋值，否则子页面对象仍指向旧页。
+        """
+        old_page = self.page
+        self.page = page
+        self._rebind_child_pages(old_page, page)
+        self.ensure_api()
 
     async def create_new_instance(self, page=None, close_other_tabs=True):
         """创建新页面实例。Returns: (AsyncWebUI 子类实例, AsyncPage)"""

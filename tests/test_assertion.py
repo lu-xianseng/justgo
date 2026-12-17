@@ -399,3 +399,46 @@ class TestNegationLogging:
             logger.remove(sink_id)
 
         assert messages == ["元素不可见: <Element 登录按钮(#a)>"], messages
+
+
+class TestSelectorStringLocator:
+    """文档承诺 locator 可以传选择器字符串；expect() 不认字符串，必须自己转"""
+
+    def test_bound_page_converts_selector_string(self, monkeypatch):
+        from just_go._internal import asserts as asserts_mod
+
+        seen = {}
+
+        class Recorder:
+            def __getattr__(self, name):
+                return lambda *a, **kw: None
+
+        class Page:
+            @staticmethod
+            def locator(selector):
+                seen["selector"] = selector
+                return "native-locator"
+
+        monkeypatch.setattr(
+            asserts_mod,
+            "sync_expect",
+            lambda t: (seen.__setitem__("target", t), Recorder())[1],
+        )
+        from just_go.asserts import SyncAssert
+
+        SyncAssert(Page()).assert_not_visible("#login-btn")
+        assert seen["selector"] == "#login-btn"
+        assert seen["target"] == "native-locator"
+
+    def test_unbound_page_keeps_passing_through(self, monkeypatch):
+        """未绑定 page 时保持旧行为（传 Element / Locator 的写法不受影响）"""
+        from just_go._internal import asserts as asserts_mod
+
+        class Recorder:
+            def __getattr__(self, name):
+                return lambda *a, **kw: None
+
+        monkeypatch.setattr(asserts_mod, "sync_expect", lambda t: Recorder())
+        from just_go.asserts import SyncAssert
+
+        SyncAssert().assert_not_text("#a", "x")  # 不抛异常即可

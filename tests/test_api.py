@@ -180,9 +180,11 @@ class TestRequestConstruction:
         req = APIRequest(ctx, base_url="http://h", headers={"A": "1"})
         req.get("/list", params={"pageNo": 1}, headers={"A": "2", "B": "3"})
         call = ctx.calls[0]
-        assert call["url"] == "http://h/list"
+        # params 拼进 URL 查询串：Playwright 的 params= 只认 dict/str，
+        # 二元组序列会被静默丢弃，所以框架统一自己拼接
+        assert call["url"] == "http://h/list?pageNo=1"
         assert call["method"] == "GET"
-        assert call["params"] == {"pageNo": 1}
+        assert "params" not in call
         assert call["headers"] == {"A": "2", "B": "3"}  # 调用时覆盖全局同名项
 
     def test_timeout_and_fail_on_status_forwarded(self):
@@ -303,7 +305,7 @@ class TestAsyncClient:
         assert isinstance(resp, AsyncApiResponse)
         assert resp.status_code == 200
         assert data == {"code": 0}
-        assert ctx.calls[0]["params"] == {"p": 1}
+        assert ctx.calls[0]["url"] == "http://h/x?p=1"
         assert ctx.calls[0]["headers"] == {"A": "1"}
 
     def test_async_assert_status_raises(self):
@@ -681,3 +683,123 @@ class TestInitApiDegrades:
 
         view = SyncWebUI(Page())
         assert view._SyncWebUI__api is None
+
+
+class TestOriginFiltering:
+    """鉴权头只沿用「同源」请求：不能拿 startswith 比对主机名"""
+
+    def _ctx_and_client(self, base):
+        ctx = FakeEventContext()
+        ctx.request = object()
+        client = APIRequest(ctx, base_url=base)
+        client.bind_auth(ctx, page=None)
+        return ctx, client
+
+    def _emit(self, ctx, url, headers=None):
+        class Req:
+            pass
+
+        r = Req()
+        r.url = url
+        r.headers = headers or {"Authorization": "Bearer t"}
+        ctx.emit(r)
+
+    def test_same_host_other_port_not_captured(self):
+        ctx, client = self._ctx_and_client("http://10.1.1.1")
+        self._emit(ctx, "http://10.1.1.1:8080/x")
+        assert client.headers == {}, "端口不同就是不同源，不能沿用对方的鉴权头"
+
+    def test_similar_host_prefix_not_captured(self):
+        """base=http://10.1.1.1 时 http://10.1.1.10 曾因 startswith 被误判同源"""
+        ctx, client = self._ctx_and_client("http://10.1.1.1")
+        self._emit(ctx, "http://10.1.1.10/api/x")
+        assert client.headers == {}
+
+    def test_default_port_is_normalized(self):
+        """http://h:80 与 http://h 是同一个源，否则带默认端口的数据抓不到鉴权头"""
+        ctx, client = self._ctx_and_client("http://h")
+        self._emit(ctx, "http://h:80/api/x")
+        assert client.headers["Authorization"] == "Bearer t"
+
+    def test_same_origin_captured(self):
+        ctx, client = self._ctx_and_client("http://10.1.1.1/api")
+        self._emit(ctx, "http://10.1.1.1/api/x")
+        assert client.headers["Authorization"] == "Bearer t"
+        assert client._auth_captured is True
+
+
+class TestParamsEncoding:
+    """params 支持 requests 的两种写法，且不能被 Playwright 静默丢掉"""
+
+    def test_list_of_pairs_is_encoded(self):
+        ctx = FakeContext()
+        req = APIRequest(ctx, base_url="http://h")
+        req.get("/x", params=[("a", "1"), ("a", "2")])
+        assert ctx.calls[0]["url"] == "http://h/x?a=1&a=2"
+
+    def test_existing_query_is_kept(self):
+        ctx = FakeContext()
+        req = APIRequest(ctx, base_url="http://h")
+        req.get("/x?a=0", params={"b": 1})
+        assert ctx.calls[0]["url"] == "http://h/x?a=0&b=1"
+
+
+class TestResponseHeadersCaseInsensitive:
+    def test_any_case_lookup(self):
+        resp = ApiResponse(FakeResponse())
+        assert resp.headers["Content-Type"] == "application/json"
+        assert resp.headers["content-type"] == "application/json"
+        assert "CONTENT-TYPE" in resp.headers
+
+
+class TestTimeoutAndRetryFollowConfigAtCallTime:
+    """config.api.* 是运行时项：用例里改完下一次请求就该生效"""
+
+    def test_timeout_reread_when_not_explicit(self, monkeypatch):
+        from just_go._internal.settings import config as settings_config
+
+        ctx = FakeContext()
+        req = APIRequest(ctx, base_url="http://h")
+        monkeypatch.setattr(settings_config.api, "timeout", 5.0)
+        req.get("/x")
+        assert ctx.calls[-1]["timeout"] == 5000
+
+    def test_explicit_timeout_wins(self, monkeypatch):
+        from just_go._internal.settings import config as settings_config
+
+        ctx = FakeContext()
+        req = APIRequest(ctx, base_url="http://h", timeout=9)
+        monkeypatch.setattr(settings_config.api, "timeout", 5.0)
+        req.get("/x")
+        assert ctx.calls[-1]["timeout"] == 9000
+
+    def test_direct_assignment_counts_as_explicit(self, monkeypatch):
+        """用例里 page.api.timeout = 60 这种写法也必须生效"""
+        from just_go._internal.settings import config as settings_config
+
+        ctx = FakeContext()
+        req = APIRequest(ctx, base_url="http://h")
+        req.timeout = 7
+        monkeypatch.setattr(settings_config.api, "timeout", 5.0)
+        req.get("/x")
+        assert ctx.calls[-1]["timeout"] == 7000
+
+        req.retry_times = 3
+        monkeypatch.setattr(settings_config.api, "retry_times", 0)
+        req.get("/y")
+        assert ctx.calls[-1]["max_retries"] == 3
+
+    def test_retry_reread_when_not_explicit(self, monkeypatch):
+        from just_go._internal.settings import config as settings_config
+
+        ctx = FakeContext()
+        req = APIRequest(ctx, base_url="http://h")
+        monkeypatch.setattr(settings_config.api, "retry_times", 2)
+        req.get("/x")
+        assert ctx.calls[-1]["max_retries"] == 2
+
+
+def test_tiny_positive_timeout_rounds_up_not_to_zero():
+    """0.0005 秒被 int() 截成 0 时，Playwright 会当成「不超时」，语义完全反了"""
+    assert _to_millis(0.0005) == 1
+    assert _to_millis(0) == 0

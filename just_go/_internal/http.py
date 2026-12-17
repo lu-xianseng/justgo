@@ -281,8 +281,17 @@ class Request:
         Args:
             http: HTTP 代理地址，如 "http://127.0.0.1:8888"
             https: HTTPS 代理地址（缺省复用 http）
+
+        两者都传 None 才表示清空代理；只传 https 时保留 http 的既有配置，
+        不能把整个 proxies 清掉（否则请求绕过代理直连，抓包/审计静默失效）。
         """
-        if http:
-            self.session.proxies = {"http": http, "https": https or http}
-        else:
+        if http is None and https is None:
             self.session.proxies = {}
+            return
+        proxies = dict(self.session.proxies or {})
+        if http is not None:
+            proxies["http"] = http
+            proxies.setdefault("https", https or http)
+        if https is not None:
+            proxies["https"] = https
+        self.session.proxies = proxies

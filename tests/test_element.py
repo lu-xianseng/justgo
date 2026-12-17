@@ -525,3 +525,22 @@ class TestAssertCompatible:
 
     def test_to_locator_keeps_selector(self):
         assert _to_locator("#submit") == "#submit"
+
+
+class TestPathLikeLogMasking:
+    """pathlib.Path 上传文件时也要只留文件名，与 str 一致"""
+
+    def test_fmt_raw_masks_pathlib_path(self):
+        from pathlib import Path
+
+        from just_go._internal.element import _fmt_raw
+
+        assert _fmt_raw(Path("D:/客户/项目/logo.png")) == '"logo.png"'
+        assert _fmt_raw([Path("D:/客户/项目/logo.png")]) == "[logo.png]"
+
+    def test_fmt_raw_keeps_non_path_values(self):
+        from pathlib import Path
+
+        from just_go._internal.element import _fmt_raw
+
+        assert _fmt_raw(Path("simple")) == '"simple"'

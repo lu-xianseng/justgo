@@ -29,8 +29,10 @@ class PageExport(BasePage):
 
     def __init__(self, page):
         super().__init__(page)
-        # 断言独立成类：内置断言 + 项目自定义断言都在 Asserts 里
-        self.asserts = Asserts()
+        # 断言独立成类：内置断言 + 项目自定义断言都在 Asserts 里。
+        # 必须把 page 传进去：assert_xxx 支持传选择器字符串，而 expect() 只认 Locator，
+        # 断言对象要靠 page 把字符串转成 Locator（Asserts 的基类 SyncAssert 接收 page）。
+        self.asserts = Asserts(self.page)
         self.login_page = LoginPage(self.page)
 
     def __getattr__(self, name):

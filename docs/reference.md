@@ -87,7 +87,12 @@
 
 执行环境解析顺序：项目根有 `Pipfile` 且 `pipenv --venv` 可用 → 用项目独立虚拟环境
 （`pipenv run python -m pytest`）；否则用当前解释器。设 `JUSTGO_SKIP_PROJECT_VENV=1` 强制用当前环境。
+探测时固定带 `PIPENV_IGNORE_VIRTUALENVS=1`：当前 shell 激活了**别的项目**的虚拟环境时，
+pipenv 会直接把那个环境报成「本项目已有环境」，于是用错解释器、报 `No module named pytest`。
 并行前的 xdist 检查用的是**实际执行 pytest 的解释器**，因此 CLI 与项目环境不同也不会误报。
+
+**0.4.8 起** `run.parallel` 与 `--tag` 可以一起用：并行时每个 worker 自己加载 tag 数据并在
+收集阶段筛选，`--tag <用例ID>` 只会执行命中的用例（此前会跑全部）。
 
 显式要求并行但项目没装 `pytest-xdist` 时，CLI 会直接提示安装命令，而不是让 pytest 报
 `unrecognized arguments: -n`。
@@ -119,7 +124,7 @@ parallel_dist = load
 | allure 原始结果 | 每个 worker 写 `cache/report/gwN/`；worker 退出时把文件并回 `cache/report/`，**报告只由主进程生成一份**（xdist 下 worker 全部先退出、主进程最后收尾，此时结果已齐全） |
 | 日志文件 | 文件名带 worker 标识：`<时间>-gw0.log`，串行时为 `<时间>.log` |
 | 页面录制 | 每个 worker 输出到 `cache/temp/video/gwN/`，互不干扰 |
-| tag 数据加载 | 只在主进程加载一次，worker 不重复加载 |
+| tag 数据加载 | **每个 worker 各自加载**（xdist 的收集与 tag 筛选都在 worker 进程里执行，只给主进程加载会让并行时 `--tag` 与 `跳过原因` 全部失效） |
 
 > 为什么不是「谁最后收尾谁生成报告」：各 worker 退出时刻只差几毫秒，跨进程判定要么拖到超时、
 > 要么产出两份（一份残缺、一份完整）。实测 4 worker 时主进程最后收尾是稳定行为。
@@ -264,6 +269,10 @@ attach_on = failure
 [image]
 threshold = 0.90
 ```
+
+路径里可以用 `%VAR%` / `$VAR` 展开（如 `%LOCALAPPDATA%\Google\Chrome\...`），两种写法在
+Windows 与 Linux 都能用；写成字面量的 `%`（如「覆盖率 90%」）也不会报错。数字项留空等价于 0，
+行内注释（前置空白的 `#` / `;`）会被剥离。
 
 里面的路径都是机器相关的，团队各不相同，适合每台机器放一份并加进 `.gitignore`。
 
@@ -454,6 +463,8 @@ demo/
 
 `SyncAssert` / `AsyncAssert` 各 52 个方法（28 个正向 + 24 个反向），两套名字与语义完全一致。
 `page.assert_xxx(...)` 由 `PageExport.__getattr__` 转发，`locator` 参数可传 `Element` 或 selector 字符串。
+传 selector 字符串依赖断言对象绑定了 page——模板里 `Asserts(self.page)` 已绑定；
+自己新建 `Asserts()` 不传 page 时只能传 `Element` / 原生 `Locator`。
 
 | 类别 | 正向方法 |
 | --- | --- |
@@ -591,6 +602,8 @@ ffmpeg 还没等到 `stop()` 就先退出了（被系统结束、抓屏设备被
 **0.4.4 起**，`browser_path` 会在开跑前预检：配了却不存在时直接以退出码 4 终止，
 并列出本机探测到的 Chrome/Edge 路径，不再等到每条用例 setup 时才报
 `executable doesn't exist`（一条用例一次、整批跑完才停）。留空表示用 Playwright 自带浏览器。
+预检与真正 launch 使用同一套 `~` / `%VAR%` 展开（0.4.8 起），
+不会出现「预检通过、用例里仍报路径不存在」。
 报 `Playwright Sync API inside the asyncio loop` 说明有插件或 `sitecustomize` 提前起了事件循环，
 框架会在日志里打印检测到的 loop 与活动任务。**0.4.2 起**，浏览器启动阶段自身失败（launch /
 new_context / new_page 抛异常）也会被彻底收尾，不再把 driver 的事件循环留给下一条用例——

@@ -152,3 +152,24 @@ class TestPatchMethod:
         assert kwargs["method"] == "PATCH"
         assert kwargs["url"] == "http://x"
         assert kwargs["json"] == {"a": 1}
+
+
+class TestSetProxyPartial:
+    """只传 https 时不能把整个 proxies 清掉（会绕过代理直连）"""
+
+    def test_https_only_keeps_https_proxy(self):
+        req = Request()
+        req.set_proxy(https="http://127.0.0.1:8888")
+        assert req.session.proxies == {"https": "http://127.0.0.1:8888"}
+
+    def test_https_only_keeps_existing_http_proxy(self):
+        req = Request()
+        req.set_proxy(http="http://h")
+        req.set_proxy(https="http://s")
+        assert req.session.proxies == {"http": "http://h", "https": "http://s"}
+
+    def test_no_args_clears(self):
+        req = Request()
+        req.set_proxy(http="http://h")
+        req.set_proxy()
+        assert req.session.proxies == {}

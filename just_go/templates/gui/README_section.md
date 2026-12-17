@@ -33,6 +33,8 @@
 
 `BasePage` 只被 `PageExport` 使用，它继承框架 `SyncWebUI`，自动获得滚动/上传/截图/iframe/文本等待/属性/JS/接口 mock/拖拽/响应拦截，另补充 wait_visible/get_text/is_visible/多标签页。
 
+> 切换标签页请走 `page.switch_to_latest_tab()` 或 `page.switch_to_page(p)`：它们会把**所有子页面对象**（`page.login_page` 及其内部组件）的 page 一起改绑。直接给 `page.page` 赋值不会通知子页面对象，之后的元素动作仍会落在旧标签页上。
+
 ## 怎么开发 GUI 用例（三步走）
 
 ### 1. 写页面（pages/<模块>/）

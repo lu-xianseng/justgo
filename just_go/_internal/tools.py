@@ -39,6 +39,26 @@ def _safe_version(package: str) -> str:
         return "unknown"
 
 
+def _allure_marker(marker):
+    """allure 的标签函数结果是否可以交给 item.add_marker。
+
+    allure_commons 的 ``severity()`` / ``epic()`` 等返回的是「装饰器」：只有装了
+    allure-pytest 时它才是 pytest 认的 Marker（``MarkDecorator``）；没装时返回的是
+    一个普通函数，``item.add_marker(函数)`` 会在收集阶段抛
+    ``ValueError: is not a string or pytest.mark.* Marker``，把整个套件打成
+    INTERNALERROR。框架依赖只声明了 allure-python-commons，所以必须自己判类型。
+
+    注意类型必须包含 ``MarkDecorator``：pytest 的 add_marker 只接受
+    ``str | MarkDecorator``，只判 ``Mark`` 会把装了 allure-pytest 时返回的
+    MarkDecorator 一并丢掉，报告里的等级/分类标签全部消失。
+    """
+    from _pytest.mark.structures import Mark, MarkDecorator
+
+    if isinstance(marker, (Mark, MarkDecorator, str)):
+        return marker
+    return None
+
+
 class GenerateReport:
     LEVEL_MAP = {
         "L1": allure.severity_level.BLOCKER,
@@ -178,19 +198,24 @@ class GenerateReport:
     #: pytest 配置里塞中文长句，既无法用于 -m 筛选，也会污染报告的标签。
     MARKER_COLUMNS = ("用例级别",)
 
+    def _add(self, item, marker):
+        """加 allure 标签；没装 allure-pytest 时静默跳过（否则收集阶段直接崩）"""
+        marker = _allure_marker(marker)
+        if marker is not None:
+            item.add_marker(marker)
+
     def add_mark(self, item, item_config, tags):
         level = tags.get("用例级别", "").upper()
         # 用例级别缺失/非法时降级为 NORMAL，避免收集阶段 KeyError 崩溃
-        item.add_marker(
-            allure.severity(self.LEVEL_MAP.get(level, allure.severity_level.NORMAL))
-        )
+        self._add(item, allure.severity(self.LEVEL_MAP.get(level, allure.severity_level.NORMAL)))
         # 禅道用例地址属于测试项目，由测试项目通过环境变量注入，未配置时跳过用例链接
         test_case_base_url = os.environ.get("JUSTGO_TEST_CASE_BASE_URL")
         if test_case_base_url:
-            item.add_marker(
+            self._add(
+                item,
                 allure.testcase(
                     f"{test_case_base_url}/index.php?m=testcase&f=view&caseID={tags.get('用例ID')}"
-                )
+                ),
             )
         # 行为树标签：仅当 CSV 提供对应列且值非空时添加；
         # 传空值会生成无 value 的 epic/feature/story label，报告 Behaviors 里表现为空分组
@@ -201,7 +226,7 @@ class GenerateReport:
         ):
             value = tags.get(column)
             if value:
-                item.add_marker(label_fn(value))
+                self._add(item, label_fn(value))
         for attr in self.MARKER_COLUMNS:
             value = tags.get(attr)
             if not value:

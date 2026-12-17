@@ -21,6 +21,7 @@
 - 链式定位（first/last/nth/filter/get_by_*/locator 等）返回包装后的 Element，日志能力不丢
 - 原生 Locator 用 .native 取（.locator 保留 Playwright 原义：子元素定位）
 """
+import os
 from typing import TYPE_CHECKING, Any, cast, overload
 
 import allure
@@ -195,6 +196,18 @@ def _basename(value):
     return str(value).replace("\\", "/").rsplit("/", 1)[-1]
 
 
+def _locator_selector(locator, fallback):
+    """从原生 Locator 上取 Playwright 的完整选择器表达式（取不到时用 fallback）。
+
+    Locator 内部把链式操作都编码进选择器（``iframe.list >> nth=1``、
+    ``div >> internal:has-text="x"``），frame_locator 只收字符串，所以链式
+    派生出的 Element 必须用这个表达式，而不是派生前的原始表达式。
+    """
+    impl = getattr(locator, "_impl_obj", None)
+    selector = getattr(impl, "_selector", None)
+    return selector if isinstance(selector, str) and selector else fallback
+
+
 #: 只有“看起来像文件路径”的值才截成文件名：带盘符（D:\...）、以分隔符开头
 #: （/tmp/x、\\server\x）、或最后一段带常见文件扩展名。
 #: 否则 fill("2026/11/13") 会被记成 "13"、evaluate("a/b") 只剩 "b"，
@@ -217,12 +230,20 @@ def _looks_like_path(value: str) -> bool:
 
 
 def _fmt_raw(raw):
-    """值格式化：文件路径只留文件名，超长截断"""
+    """值格式化：文件路径只留文件名，超长截断
+
+    ``pathlib.Path`` 也要按路径处理：Playwright 的 set_input_files / upload_file
+    接受 Path，若只把 str 截成文件名，同一份文件换个写法就泄露整个目录结构。
+    """
     if isinstance(raw, (Element, AsyncElement)):
         return repr(raw)
+    if isinstance(raw, os.PathLike):
+        raw = os.fspath(raw)
     if isinstance(raw, (list, tuple)):
         items = [
-            _basename(x) if isinstance(x, str) and _looks_like_path(x) else str(x)
+            _basename(os.fspath(x) if isinstance(x, os.PathLike) else x)
+            if isinstance(x, (str, os.PathLike)) and _looks_like_path(os.fspath(x))
+            else str(x)
             for x in raw
         ]
         text = "[" + ", ".join(items) + "]"
@@ -288,10 +309,15 @@ class Element(_SyncLocatorBase):
         return any(k in key for k in _SENSITIVE_KEYS)
 
     def _derive(self, locator):
-        """基于新 Locator 派生 Element，保持包装和日志能力"""
+        """基于新 Locator 派生 Element，保持包装和日志能力
+
+        selector 从新 Locator 上取，而不是沿用原始表达式：`page.iframe.nth(1)`
+        的 native 是「第二个 iframe」，但 selector 若还是 `iframe.list`，
+        switch_to_frame(它) 会进第一个 iframe（frame_locator 只收字符串）。
+        """
         return Element(
             self._owner,
-            selector=self._selector,
+            selector=_locator_selector(locator, self._selector),
             desc=self._desc,
             attr=self._attr,
             sensitive=self._sensitive,
@@ -480,10 +506,10 @@ class AsyncElement(_AsyncLocatorBase):
         return any(k in key for k in _SENSITIVE_KEYS)
 
     def _derive(self, locator):
-        """基于新 Locator 派生 AsyncElement"""
+        """基于新 Locator 派生 AsyncElement（selector 取链式表达式，理由同同步版）"""
         return AsyncElement(
             self._owner,
-            selector=self._selector,
+            selector=_locator_selector(locator, self._selector),
             desc=self._desc,
             attr=self._attr,
             sensitive=self._sensitive,

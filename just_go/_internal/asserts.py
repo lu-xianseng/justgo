@@ -25,12 +25,15 @@ from just_go._internal.logger import logger
 from just_go._internal.settings import config
 
 
-def _to_locator(obj):
-    """Element / AsyncElement 还原成原生 Locator，selector 字符串或 Page 原样返回
+def _to_locator(obj, page=None):
+    """Element / AsyncElement 还原成原生 Locator；有 page 时选择器字符串转成 Locator
 
     FrameElement / AsyncFrameElement 的原生对象是 FrameLocator，Playwright 的 expect()
     不认（抛 "Unsupported type"），这里转成指向 iframe 元素的 Locator —— 对 iframe
     本身断言可见/挂载是常见需求，比让用户自己 .native 好用。
+
+    字符串必须转成 Locator：文档承诺 locator 可以传选择器字符串，但 expect()
+    没有字符串分支，原样传会抛 ``Unsupported type: <class 'str'>``。
     """
     from just_go._internal.element import AsyncFrameElement, FrameElement
 
@@ -40,6 +43,8 @@ def _to_locator(obj):
         return getattr(obj.native, "owner", None) or obj.native
     if isinstance(obj, (Element, AsyncElement)):
         return obj.native
+    if isinstance(obj, str) and page is not None:
+        return page.locator(obj)
     return obj
 
 
@@ -319,63 +324,78 @@ class SyncAssert(AssertCommon):
 
     每个 assert_xxx 都在下一行写着配套的 assert_not_xxx（显式方法，IDE 可补全/跳转），
     反向断言同样走 Playwright 的自动等待重试，不必自己取文本再比较。
+
+    ``page`` 用于把选择器字符串转成 Locator（expect 不支持字符串）。页面对象
+    （PageExport）在构造时把 page 交给断言集合，切标签时框架会一并改绑。
     """
+
+    #: 断言所属的页面（选择器字符串定位用）；未绑定时只能传 Element / Locator
+    page = None
+
+    def __init__(self, page=None):
+        """绑定断言所属的 page：绑定后 assert_xxx("#选择器") 才能工作"""
+        if page is not None:
+            self.page = page
+
+    def _loc(self, locator):
+        """locator 入参归一化：Element / Locator / 选择器字符串（需已绑定 page）"""
+        return _to_locator(locator, self.page)
 
     # ---- 可见性 / 存在 ----
     def assert_visible(self, locator, timeout=None):
         """断言元素可见"""
-        sync_expect(_to_locator(locator)).to_be_visible(timeout=timeout)
+        sync_expect(self._loc(locator)).to_be_visible(timeout=timeout)
         logger.info(f"元素可见: {locator}")
 
     def assert_not_visible(self, locator, timeout=None):
         """断言元素不可见（存在但不可见，或不存在）；断言元素可从 DOM 上彻底消失用 assert_not_attached"""
-        sync_expect(_to_locator(locator)).not_to_be_visible(timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_be_visible(timeout=timeout)
         logger.info(f"元素不可见: {locator}")
 
     def assert_hidden(self, locator, timeout=None):
         """断言元素隐藏（不存在或不可见）；只想断言「存在但不可见」用 assert_not_visible"""
-        sync_expect(_to_locator(locator)).to_be_hidden(timeout=timeout)
+        sync_expect(self._loc(locator)).to_be_hidden(timeout=timeout)
         logger.info(f"元素隐藏: {locator}")
 
     def assert_not_hidden(self, locator, timeout=None):
         """断言元素未隐藏（存在且可见）"""
-        sync_expect(_to_locator(locator)).not_to_be_hidden(timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_be_hidden(timeout=timeout)
         logger.info(f"元素未隐藏: {locator}")
 
     def assert_attached(self, locator, timeout=None):
         """断言元素已挂载到 DOM（不要求可见）"""
-        sync_expect(_to_locator(locator)).to_be_attached(timeout=timeout)
+        sync_expect(self._loc(locator)).to_be_attached(timeout=timeout)
         logger.info(f"元素已挂载: {locator}")
 
     def assert_not_attached(self, locator, timeout=None):
         """断言元素未挂载到 DOM（从 DOM 上移除）"""
-        sync_expect(_to_locator(locator)).not_to_be_attached(timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_be_attached(timeout=timeout)
         logger.info(f"元素未挂载: {locator}")
 
     def assert_empty(self, locator, timeout=None):
         """断言元素内没有子节点/文本（空列表、空表格）"""
-        sync_expect(_to_locator(locator)).to_be_empty(timeout=timeout)
+        sync_expect(self._loc(locator)).to_be_empty(timeout=timeout)
         logger.info(f"元素为空: {locator}")
 
     def assert_not_empty(self, locator, timeout=None):
         """断言元素内有子节点/文本（列表、表格非空）"""
-        sync_expect(_to_locator(locator)).not_to_be_empty(timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_be_empty(timeout=timeout)
         logger.info(f"元素不为空: {locator}")
 
     def assert_count(self, locator, count, timeout=None):
         """断言匹配的元素数量等于 count"""
-        sync_expect(_to_locator(locator)).to_have_count(count, timeout=timeout)
+        sync_expect(self._loc(locator)).to_have_count(count, timeout=timeout)
         logger.info(f"元素数量等于 {count}: {locator}")
 
     def assert_not_count(self, locator, count, timeout=None):
         """断言匹配的元素数量不等于 count"""
-        sync_expect(_to_locator(locator)).not_to_have_count(count, timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_have_count(count, timeout=timeout)
         logger.info(f"元素数量不等于 {count}: {locator}")
 
     # ---- 文本 / 值 ----
     def assert_text(self, locator, expected, timeout=None, ignore_case=None, use_inner_text=None):
         """断言元素文本等于 expected（支持正则与列表，与 Playwright 一致）"""
-        sync_expect(_to_locator(locator)).to_have_text(
+        sync_expect(self._loc(locator)).to_have_text(
             expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
         logger.info(f"元素文本等于 '{expected}': {locator}")
@@ -384,7 +404,7 @@ class SyncAssert(AssertCommon):
         self, locator, expected, timeout=None, ignore_case=None, use_inner_text=None
     ):
         """断言元素文本不等于 expected（支持正则与列表）"""
-        sync_expect(_to_locator(locator)).not_to_have_text(
+        sync_expect(self._loc(locator)).not_to_have_text(
             expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
         logger.info(f"元素文本不等于 '{expected}': {locator}")
@@ -393,7 +413,7 @@ class SyncAssert(AssertCommon):
         self, locator, expected, timeout=None, ignore_case=None, use_inner_text=None
     ):
         """断言元素文本包含 expected（expected 可为子串、正则或它们的列表）"""
-        sync_expect(_to_locator(locator)).to_contain_text(
+        sync_expect(self._loc(locator)).to_contain_text(
             expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
         logger.info(f"元素文本包含 '{expected}': {locator}")
@@ -402,121 +422,121 @@ class SyncAssert(AssertCommon):
         self, locator, expected, timeout=None, ignore_case=None, use_inner_text=None
     ):
         """断言元素文本不包含 expected（expected 可为子串、正则或它们的列表）"""
-        sync_expect(_to_locator(locator)).not_to_contain_text(
+        sync_expect(self._loc(locator)).not_to_contain_text(
             expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
         logger.info(f"元素文本不包含 '{expected}': {locator}")
 
     def assert_value(self, locator, expected, timeout=None):
         """断言输入框值等于 expected"""
-        sync_expect(_to_locator(locator)).to_have_value(expected, timeout=timeout)
+        sync_expect(self._loc(locator)).to_have_value(expected, timeout=timeout)
         logger.info(f"输入框值等于 '{expected}': {locator}")
 
     def assert_not_value(self, locator, expected, timeout=None):
         """断言输入框值不等于 expected"""
-        sync_expect(_to_locator(locator)).not_to_have_value(expected, timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_have_value(expected, timeout=timeout)
         logger.info(f"输入框值不等于 '{expected}': {locator}")
 
     def assert_values(self, locator, expected, timeout=None):
         """断言多选控件（如 multiple select）的选中值等于 expected 列表"""
-        sync_expect(_to_locator(locator)).to_have_values(expected, timeout=timeout)
+        sync_expect(self._loc(locator)).to_have_values(expected, timeout=timeout)
         logger.info(f"多选值等于 {expected}: {locator}")
 
     def assert_not_values(self, locator, expected, timeout=None):
         """断言多选控件（如 multiple select）的选中值不等于 expected 列表"""
-        sync_expect(_to_locator(locator)).not_to_have_values(expected, timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_have_values(expected, timeout=timeout)
         logger.info(f"多选值不等于 {expected}: {locator}")
 
     # ---- 状态 ----
     def assert_checked(self, locator, timeout=None):
         """断言复选框/单选框已选中"""
-        sync_expect(_to_locator(locator)).to_be_checked(timeout=timeout)
+        sync_expect(self._loc(locator)).to_be_checked(timeout=timeout)
         logger.info(f"元素已选中: {locator}")
 
     def assert_not_checked(self, locator, timeout=None):
         """断言复选框/单选框未选中"""
-        sync_expect(_to_locator(locator)).not_to_be_checked(timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_be_checked(timeout=timeout)
         logger.info(f"元素未选中: {locator}")
 
     def assert_enabled(self, locator, timeout=None):
         """断言元素可用"""
-        sync_expect(_to_locator(locator)).to_be_enabled(timeout=timeout)
+        sync_expect(self._loc(locator)).to_be_enabled(timeout=timeout)
         logger.info(f"元素可用: {locator}")
 
     def assert_not_enabled(self, locator, timeout=None):
         """断言元素不可用（disabled）"""
-        sync_expect(_to_locator(locator)).not_to_be_enabled(timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_be_enabled(timeout=timeout)
         logger.info(f"元素不可用: {locator}")
 
     def assert_disabled(self, locator, timeout=None):
         """断言元素禁用"""
-        sync_expect(_to_locator(locator)).to_be_disabled(timeout=timeout)
+        sync_expect(self._loc(locator)).to_be_disabled(timeout=timeout)
         logger.info(f"元素禁用: {locator}")
 
     def assert_not_disabled(self, locator, timeout=None):
         """断言元素未禁用（可用）"""
-        sync_expect(_to_locator(locator)).not_to_be_disabled(timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_be_disabled(timeout=timeout)
         logger.info(f"元素未禁用: {locator}")
 
     def assert_editable(self, locator, timeout=None):
         """断言元素可编辑（readonly / disabled 时为 False）"""
-        sync_expect(_to_locator(locator)).to_be_editable(timeout=timeout)
+        sync_expect(self._loc(locator)).to_be_editable(timeout=timeout)
         logger.info(f"元素可编辑: {locator}")
 
     def assert_not_editable(self, locator, timeout=None):
         """断言元素不可编辑（readonly / disabled）"""
-        sync_expect(_to_locator(locator)).not_to_be_editable(timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_be_editable(timeout=timeout)
         logger.info(f"元素不可编辑: {locator}")
 
     def assert_focused(self, locator, timeout=None):
         """断言元素已获得焦点"""
-        sync_expect(_to_locator(locator)).to_be_focused(timeout=timeout)
+        sync_expect(self._loc(locator)).to_be_focused(timeout=timeout)
         logger.info(f"元素获得焦点: {locator}")
 
     def assert_not_focused(self, locator, timeout=None):
         """断言元素未获得焦点"""
-        sync_expect(_to_locator(locator)).not_to_be_focused(timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_be_focused(timeout=timeout)
         logger.info(f"元素未获得焦点: {locator}")
 
     # ---- 属性 / 标识 ----
     def assert_attribute(self, locator, name, value=None, timeout=None):
         """断言元素属性 name 等于 value；value 省略时只断言属性存在"""
-        sync_expect(_to_locator(locator)).to_have_attribute(name, value, timeout=timeout)
+        sync_expect(self._loc(locator)).to_have_attribute(name, value, timeout=timeout)
         logger.info(f"元素属性 {name}={value}: {locator}")
 
     def assert_not_attribute(self, locator, name, value=None, timeout=None):
         """断言元素属性 name 不等于 value；value 省略时断言属性不存在"""
-        sync_expect(_to_locator(locator)).not_to_have_attribute(name, value, timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_have_attribute(name, value, timeout=timeout)
         logger.info(f"元素属性 {name} 不等于 {value}: {locator}")
 
     def assert_id(self, locator, expected, timeout=None):
         """断言元素 id 等于 expected"""
-        sync_expect(_to_locator(locator)).to_have_id(expected, timeout=timeout)
+        sync_expect(self._loc(locator)).to_have_id(expected, timeout=timeout)
         logger.info(f"元素 id 等于 '{expected}': {locator}")
 
     def assert_not_id(self, locator, expected, timeout=None):
         """断言元素 id 不等于 expected"""
-        sync_expect(_to_locator(locator)).not_to_have_id(expected, timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_have_id(expected, timeout=timeout)
         logger.info(f"元素 id 不等于 '{expected}': {locator}")
 
     def assert_class(self, locator, expected, timeout=None):
         """断言元素 class 属性与 expected 完全一致（顺序无关）；只关心部分 class 用 assert_class_contains"""
-        sync_expect(_to_locator(locator)).to_have_class(expected, timeout=timeout)
+        sync_expect(self._loc(locator)).to_have_class(expected, timeout=timeout)
         logger.info(f"元素 class 完全匹配 '{expected}': {locator}")
 
     def assert_not_class(self, locator, expected, timeout=None):
         """断言元素 class 属性与 expected 不完全一致（顺序无关）"""
-        sync_expect(_to_locator(locator)).not_to_have_class(expected, timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_have_class(expected, timeout=timeout)
         logger.info(f"元素 class 不匹配 '{expected}': {locator}")
 
     def assert_class_contains(self, locator, expected, timeout=None):
         """断言元素 class 包含 expected 里的全部类名（expected 可为空格分隔字符串或列表）"""
-        sync_expect(_to_locator(locator)).to_contain_class(expected, timeout=timeout)
+        sync_expect(self._loc(locator)).to_contain_class(expected, timeout=timeout)
         logger.info(f"元素 class 包含 '{expected}': {locator}")
 
     def assert_not_class_contains(self, locator, expected, timeout=None):
         """断言元素 class 不包含 expected 里的全部类名"""
-        sync_expect(_to_locator(locator)).not_to_contain_class(expected, timeout=timeout)
+        sync_expect(self._loc(locator)).not_to_contain_class(expected, timeout=timeout)
         logger.info(f"元素 class 不包含 '{expected}': {locator}")
 
     # ---- 页面 ----
@@ -549,55 +569,67 @@ class AsyncAssert(AssertCommon):
     方法集合与 SyncAssert 完全一致，反向断言同样写在正向断言下面。
     """
 
+    #: 断言所属的页面（选择器字符串定位用）；未绑定时只能传 Element / Locator
+    page = None
+
+    def __init__(self, page=None):
+        """绑定断言所属的 page：绑定后 assert_xxx("#选择器") 才能工作"""
+        if page is not None:
+            self.page = page
+
+    def _loc(self, locator):
+        """locator 入参归一化（理由同 SyncAssert）"""
+        return _to_locator(locator, self.page)
+
     # ---- 可见性 / 存在 ----
     async def assert_visible(self, locator, timeout=None):
         """断言元素可见"""
-        await async_expect(_to_locator(locator)).to_be_visible(timeout=timeout)
+        await async_expect(self._loc(locator)).to_be_visible(timeout=timeout)
         logger.info(f"元素可见: {locator}")
 
     async def assert_not_visible(self, locator, timeout=None):
         """断言元素不可见（存在但不可见，或不存在）；断言元素可从 DOM 上彻底消失用 assert_not_attached"""
-        await async_expect(_to_locator(locator)).not_to_be_visible(timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_be_visible(timeout=timeout)
         logger.info(f"元素不可见: {locator}")
 
     async def assert_hidden(self, locator, timeout=None):
         """断言元素隐藏（不存在或不可见）；只想断言「存在但不可见」用 assert_not_visible"""
-        await async_expect(_to_locator(locator)).to_be_hidden(timeout=timeout)
+        await async_expect(self._loc(locator)).to_be_hidden(timeout=timeout)
         logger.info(f"元素隐藏: {locator}")
 
     async def assert_not_hidden(self, locator, timeout=None):
         """断言元素未隐藏（存在且可见）"""
-        await async_expect(_to_locator(locator)).not_to_be_hidden(timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_be_hidden(timeout=timeout)
         logger.info(f"元素未隐藏: {locator}")
 
     async def assert_attached(self, locator, timeout=None):
         """断言元素已挂载到 DOM（不要求可见）"""
-        await async_expect(_to_locator(locator)).to_be_attached(timeout=timeout)
+        await async_expect(self._loc(locator)).to_be_attached(timeout=timeout)
         logger.info(f"元素已挂载: {locator}")
 
     async def assert_not_attached(self, locator, timeout=None):
         """断言元素未挂载到 DOM（从 DOM 上移除）"""
-        await async_expect(_to_locator(locator)).not_to_be_attached(timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_be_attached(timeout=timeout)
         logger.info(f"元素未挂载: {locator}")
 
     async def assert_empty(self, locator, timeout=None):
         """断言元素内没有子节点/文本（空列表、空表格）"""
-        await async_expect(_to_locator(locator)).to_be_empty(timeout=timeout)
+        await async_expect(self._loc(locator)).to_be_empty(timeout=timeout)
         logger.info(f"元素为空: {locator}")
 
     async def assert_not_empty(self, locator, timeout=None):
         """断言元素内有子节点/文本（列表、表格非空）"""
-        await async_expect(_to_locator(locator)).not_to_be_empty(timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_be_empty(timeout=timeout)
         logger.info(f"元素不为空: {locator}")
 
     async def assert_count(self, locator, count, timeout=None):
         """断言匹配的元素数量等于 count"""
-        await async_expect(_to_locator(locator)).to_have_count(count, timeout=timeout)
+        await async_expect(self._loc(locator)).to_have_count(count, timeout=timeout)
         logger.info(f"元素数量等于 {count}: {locator}")
 
     async def assert_not_count(self, locator, count, timeout=None):
         """断言匹配的元素数量不等于 count"""
-        await async_expect(_to_locator(locator)).not_to_have_count(count, timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_have_count(count, timeout=timeout)
         logger.info(f"元素数量不等于 {count}: {locator}")
 
     # ---- 文本 / 值 ----
@@ -605,7 +637,7 @@ class AsyncAssert(AssertCommon):
         self, locator, expected, timeout=None, ignore_case=None, use_inner_text=None
     ):
         """断言元素文本等于 expected（支持正则与列表，与 Playwright 一致）"""
-        await async_expect(_to_locator(locator)).to_have_text(
+        await async_expect(self._loc(locator)).to_have_text(
             expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
         logger.info(f"元素文本等于 '{expected}': {locator}")
@@ -614,7 +646,7 @@ class AsyncAssert(AssertCommon):
         self, locator, expected, timeout=None, ignore_case=None, use_inner_text=None
     ):
         """断言元素文本不等于 expected（支持正则与列表）"""
-        await async_expect(_to_locator(locator)).not_to_have_text(
+        await async_expect(self._loc(locator)).not_to_have_text(
             expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
         logger.info(f"元素文本不等于 '{expected}': {locator}")
@@ -623,7 +655,7 @@ class AsyncAssert(AssertCommon):
         self, locator, expected, timeout=None, ignore_case=None, use_inner_text=None
     ):
         """断言元素文本包含 expected（expected 可为子串、正则或它们的列表）"""
-        await async_expect(_to_locator(locator)).to_contain_text(
+        await async_expect(self._loc(locator)).to_contain_text(
             expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
         logger.info(f"元素文本包含 '{expected}': {locator}")
@@ -632,123 +664,123 @@ class AsyncAssert(AssertCommon):
         self, locator, expected, timeout=None, ignore_case=None, use_inner_text=None
     ):
         """断言元素文本不包含 expected（expected 可为子串、正则或它们的列表）"""
-        await async_expect(_to_locator(locator)).not_to_contain_text(
+        await async_expect(self._loc(locator)).not_to_contain_text(
             expected, timeout=timeout, ignore_case=ignore_case, use_inner_text=use_inner_text
         )
         logger.info(f"元素文本不包含 '{expected}': {locator}")
 
     async def assert_value(self, locator, expected, timeout=None):
         """断言输入框值等于 expected"""
-        await async_expect(_to_locator(locator)).to_have_value(expected, timeout=timeout)
+        await async_expect(self._loc(locator)).to_have_value(expected, timeout=timeout)
         logger.info(f"输入框值等于 '{expected}': {locator}")
 
     async def assert_not_value(self, locator, expected, timeout=None):
         """断言输入框值不等于 expected"""
-        await async_expect(_to_locator(locator)).not_to_have_value(expected, timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_have_value(expected, timeout=timeout)
         logger.info(f"输入框值不等于 '{expected}': {locator}")
 
     async def assert_values(self, locator, expected, timeout=None):
         """断言多选控件（如 multiple select）的选中值等于 expected 列表"""
-        await async_expect(_to_locator(locator)).to_have_values(expected, timeout=timeout)
+        await async_expect(self._loc(locator)).to_have_values(expected, timeout=timeout)
         logger.info(f"多选值等于 {expected}: {locator}")
 
     async def assert_not_values(self, locator, expected, timeout=None):
         """断言多选控件（如 multiple select）的选中值不等于 expected 列表"""
-        await async_expect(_to_locator(locator)).not_to_have_values(expected, timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_have_values(expected, timeout=timeout)
         logger.info(f"多选值不等于 {expected}: {locator}")
 
     # ---- 状态 ----
     async def assert_checked(self, locator, timeout=None):
         """断言复选框/单选框已选中"""
-        await async_expect(_to_locator(locator)).to_be_checked(timeout=timeout)
+        await async_expect(self._loc(locator)).to_be_checked(timeout=timeout)
         logger.info(f"元素已选中: {locator}")
 
     async def assert_not_checked(self, locator, timeout=None):
         """断言复选框/单选框未选中"""
-        await async_expect(_to_locator(locator)).not_to_be_checked(timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_be_checked(timeout=timeout)
         logger.info(f"元素未选中: {locator}")
 
     async def assert_enabled(self, locator, timeout=None):
         """断言元素可用"""
-        await async_expect(_to_locator(locator)).to_be_enabled(timeout=timeout)
+        await async_expect(self._loc(locator)).to_be_enabled(timeout=timeout)
         logger.info(f"元素可用: {locator}")
 
     async def assert_not_enabled(self, locator, timeout=None):
         """断言元素不可用（disabled）"""
-        await async_expect(_to_locator(locator)).not_to_be_enabled(timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_be_enabled(timeout=timeout)
         logger.info(f"元素不可用: {locator}")
 
     async def assert_disabled(self, locator, timeout=None):
         """断言元素禁用"""
-        await async_expect(_to_locator(locator)).to_be_disabled(timeout=timeout)
+        await async_expect(self._loc(locator)).to_be_disabled(timeout=timeout)
         logger.info(f"元素禁用: {locator}")
 
     async def assert_not_disabled(self, locator, timeout=None):
         """断言元素未禁用（可用）"""
-        await async_expect(_to_locator(locator)).not_to_be_disabled(timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_be_disabled(timeout=timeout)
         logger.info(f"元素未禁用: {locator}")
 
     async def assert_editable(self, locator, timeout=None):
         """断言元素可编辑（readonly / disabled 时为 False）"""
-        await async_expect(_to_locator(locator)).to_be_editable(timeout=timeout)
+        await async_expect(self._loc(locator)).to_be_editable(timeout=timeout)
         logger.info(f"元素可编辑: {locator}")
 
     async def assert_not_editable(self, locator, timeout=None):
         """断言元素不可编辑（readonly / disabled）"""
-        await async_expect(_to_locator(locator)).not_to_be_editable(timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_be_editable(timeout=timeout)
         logger.info(f"元素不可编辑: {locator}")
 
     async def assert_focused(self, locator, timeout=None):
         """断言元素已获得焦点"""
-        await async_expect(_to_locator(locator)).to_be_focused(timeout=timeout)
+        await async_expect(self._loc(locator)).to_be_focused(timeout=timeout)
         logger.info(f"元素获得焦点: {locator}")
 
     async def assert_not_focused(self, locator, timeout=None):
         """断言元素未获得焦点"""
-        await async_expect(_to_locator(locator)).not_to_be_focused(timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_be_focused(timeout=timeout)
         logger.info(f"元素未获得焦点: {locator}")
 
     # ---- 属性 / 标识 ----
     async def assert_attribute(self, locator, name, value=None, timeout=None):
         """断言元素属性 name 等于 value；value 省略时只断言属性存在"""
-        await async_expect(_to_locator(locator)).to_have_attribute(name, value, timeout=timeout)
+        await async_expect(self._loc(locator)).to_have_attribute(name, value, timeout=timeout)
         logger.info(f"元素属性 {name}={value}: {locator}")
 
     async def assert_not_attribute(self, locator, name, value=None, timeout=None):
         """断言元素属性 name 不等于 value；value 省略时断言属性不存在"""
-        await async_expect(_to_locator(locator)).not_to_have_attribute(
+        await async_expect(self._loc(locator)).not_to_have_attribute(
             name, value, timeout=timeout
         )
         logger.info(f"元素属性 {name} 不等于 {value}: {locator}")
 
     async def assert_id(self, locator, expected, timeout=None):
         """断言元素 id 等于 expected"""
-        await async_expect(_to_locator(locator)).to_have_id(expected, timeout=timeout)
+        await async_expect(self._loc(locator)).to_have_id(expected, timeout=timeout)
         logger.info(f"元素 id 等于 '{expected}': {locator}")
 
     async def assert_not_id(self, locator, expected, timeout=None):
         """断言元素 id 不等于 expected"""
-        await async_expect(_to_locator(locator)).not_to_have_id(expected, timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_have_id(expected, timeout=timeout)
         logger.info(f"元素 id 不等于 '{expected}': {locator}")
 
     async def assert_class(self, locator, expected, timeout=None):
         """断言元素 class 属性与 expected 完全一致（顺序无关）；只关心部分 class 用 assert_class_contains"""
-        await async_expect(_to_locator(locator)).to_have_class(expected, timeout=timeout)
+        await async_expect(self._loc(locator)).to_have_class(expected, timeout=timeout)
         logger.info(f"元素 class 完全匹配 '{expected}': {locator}")
 
     async def assert_not_class(self, locator, expected, timeout=None):
         """断言元素 class 属性与 expected 不完全一致（顺序无关）"""
-        await async_expect(_to_locator(locator)).not_to_have_class(expected, timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_have_class(expected, timeout=timeout)
         logger.info(f"元素 class 不匹配 '{expected}': {locator}")
 
     async def assert_class_contains(self, locator, expected, timeout=None):
         """断言元素 class 包含 expected 里的全部类名（expected 可为空格分隔字符串或列表）"""
-        await async_expect(_to_locator(locator)).to_contain_class(expected, timeout=timeout)
+        await async_expect(self._loc(locator)).to_contain_class(expected, timeout=timeout)
         logger.info(f"元素 class 包含 '{expected}': {locator}")
 
     async def assert_not_class_contains(self, locator, expected, timeout=None):
         """断言元素 class 不包含 expected 里的全部类名"""
-        await async_expect(_to_locator(locator)).not_to_contain_class(expected, timeout=timeout)
+        await async_expect(self._loc(locator)).not_to_contain_class(expected, timeout=timeout)
         logger.info(f"元素 class 不包含 '{expected}': {locator}")
 
     # ---- 页面 ----

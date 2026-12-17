@@ -174,3 +174,150 @@ class TestElementPassing:
         w.scroll_to(loc)
         loc.scroll_into_view_if_needed.assert_called_once()
         page.locator.assert_not_called()
+
+
+class TestTabSwitchRebindsChildPages:
+    """切标签后子页面对象必须一起改绑，否则元素动作静默落在旧标签页上"""
+
+    def _page(self, name):
+        p = mock.Mock(name=name)
+        p.name = name
+        p.context = mock.Mock()
+        p.context.pages = []
+        return p
+
+    def test_switch_to_page_rebinds_children(self):
+        class Sub:
+            def __init__(self, page):
+                self.page = page
+
+        class Export(SyncWebUI):
+            def __init__(self, page):
+                self.page = page
+                self._SyncWebUI__api = None
+                self._SyncWebUI__api_context = page.context
+                self.login_page = Sub(page)
+
+        p1, p2 = self._page("p1"), self._page("p2")
+        obj = Export(p1)
+        obj.switch_to_page(p2)
+        assert obj.page is p2
+        assert obj.login_page.page is p2, "子页面对象仍指向旧标签页"
+
+    def test_nested_child_objects_are_rebound(self):
+        """页面对象里再嵌一层组件（page.order_page.dialog）也要改绑"""
+
+        class Inner:
+            def __init__(self, page):
+                self.page = page
+
+        class Mid:
+            def __init__(self, page):
+                self.page = page
+                self.inner = Inner(page)
+
+        class Export(SyncWebUI):
+            def __init__(self, page):
+                self.page = page
+                self._SyncWebUI__api = None
+                self._SyncWebUI__api_context = page.context
+                self.mid = Mid(page)
+
+        p1, p2 = self._page("p1"), self._page("p2")
+        obj = Export(p1)
+        obj.mid.self_ref = obj.mid  # 循环引用不能导致递归爆栈
+        obj.switch_to_page(p2)
+        assert obj.mid.page is p2
+        assert obj.mid.inner.page is p2
+
+    def test_intercept_response_removes_listener_from_original_page(self):
+        """被测方法内部切了标签页时，监听仍要从注册它的 page 上摘掉"""
+
+        class Page:
+            def __init__(self):
+                self.listeners = []
+
+            def on(self, event, handler):
+                self.listeners.append(handler)
+
+            def remove_listener(self, event, handler):
+                self.listeners.remove(handler)
+
+            def wait_for_load_state(self, *a, **k):
+                pass
+
+        p1, p2 = Page(), Page()
+
+        class Obj(SyncWebUI):
+            def __init__(self):
+                self.page = p1
+                self._SyncWebUI__api = None
+                self._SyncWebUI__api_context = p1
+
+        obj = Obj()
+
+        @SyncWebUI.intercept_response("/api/x")
+        def action(self):
+            self.page = p2
+
+        action(obj)
+        assert p1.listeners == [], "旧标签页的 response 监听泄漏了"
+        assert p2.listeners == []
+
+
+class TestChainedElementSelector:
+    """链式 Element 的 selector 必须带上链式条件（frame_locator 只收字符串）"""
+
+    def test_nth_selector_includes_chain(self):
+        from playwright.sync_api import sync_playwright
+
+        from just_go.web import element
+
+        class Ele:
+            iframe = element("iframe.list", "iframe")
+
+        class PageObj(SyncWebUI):
+            def __init__(self, page):
+                self.page = page
+                self._SyncWebUI__api = None
+                self._SyncWebUI__api_context = page.context
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content(
+                    "<iframe class='list' srcdoc='<p id=a>first</p>'></iframe>"
+                    "<iframe class='list' srcdoc='<p id=a>second</p>'></iframe>"
+                )
+                obj = PageObj(page)
+                holder = Ele()
+                holder.page = page
+                frame = obj.switch_to_frame(holder.iframe.nth(1))
+                assert frame.locator("#a").inner_text(timeout=2000) == "second"
+            finally:
+                browser.close()
+
+
+class TestCaseControlModuleName:
+    """基类豁免只看文件名，不能对整条模块路径做子串判断"""
+
+    def test_base_case_directory_does_not_exempt(self):
+        from just_go._internal.controller import CaseControl
+        from just_go._internal.errors import CaseError
+
+        def test_other():
+            pass
+
+        with pytest.raises(CaseError):
+            CaseControl(
+                "C",
+                (),
+                {"__module__": "cases.base_case.test_login_1", "test_other": test_other},
+            )
+
+    def test_base_case_file_still_exempt(self):
+        from just_go._internal.controller import CaseControl
+
+        # 基类文件本身不校验：不抛异常即为通过
+        CaseControl("C", (), {"__module__": "cases.case_base"})

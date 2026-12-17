@@ -61,9 +61,12 @@ class BasePage(SyncWebUI):
         return self._as_locator(locator).is_visible()
 
     def switch_to_latest_tab(self):
-        """切到最新打开的标签页；page.api 只在 context 真的变了时重建，已抓到的鉴权头不丢"""
-        self.page = self.page.context.pages[-1]
-        self.ensure_api()
+        """切到最新打开的标签页
+
+        走 switch_to_page：它除了换 page，还会把子页面对象（self.login_page 等）
+        一起改绑。只改 self.page 的话，元素动作仍落在旧标签页上。
+        """
+        self.switch_to_page(self.page.context.pages[-1])
 
     def close_current_tab(self):
         """关闭当前标签页并切到最新剩余页；只剩一个标签时抛错，避免拿到已关闭的页"""
@@ -71,8 +74,7 @@ class BasePage(SyncWebUI):
         if len(pages) <= 1:
             raise RuntimeError("当前只有一个标签页，没有可切换的目标，已取消关闭")
         self.page.close()
-        self.page = self.page.context.pages[-1]
-        self.ensure_api()
+        self.switch_to_page(self.page.context.pages[-1])
 
 
 class AsyncBasePage(AsyncWebUI):
@@ -95,9 +97,8 @@ class AsyncBasePage(AsyncWebUI):
         return await self._as_locator(locator).is_visible()
 
     def switch_to_latest_tab(self):
-        """切到最新打开的标签页；page.api 只在 context 真的变了时重建"""
-        self.page = self.page.context.pages[-1]
-        self.ensure_api()
+        """切到最新打开的标签页（子页面对象一并改绑，理由同同步版）"""
+        self.switch_to_page(self.page.context.pages[-1])
 
     async def close_current_tab(self):
         """关闭当前标签页并切到最新剩余页；只剩一个标签时抛错，避免拿到已关闭的页"""
@@ -105,5 +106,4 @@ class AsyncBasePage(AsyncWebUI):
         if len(pages) <= 1:
             raise RuntimeError("当前只有一个标签页，没有可切换的目标，已取消关闭")
         await self.page.close()
-        self.page = self.page.context.pages[-1]
-        self.ensure_api()
+        self.switch_to_page(self.page.context.pages[-1])

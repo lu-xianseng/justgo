@@ -509,3 +509,59 @@ class TestXdistCheckRunsInProjectRoot:
         """不传项目根时不崩溃（保持向后兼容的默认行为）"""
         monkeypatch.setattr(cli.subprocess, "run", lambda cmd, *a, **k: FakeResult(0))
         cli._warn_if_xdist_missing(["python"])
+
+
+def test_project_venv_ignores_foreign_virtual_env(tmp_path, monkeypatch):
+    """当前 shell 激活了 A 项目的 venv 时，B 项目不能被判成「已有环境」
+
+    pipenv 会优先返回 VIRTUAL_ENV 指定的环境，于是 B 项目用了 A 的环境；
+    `pipenv run` 又因 IGNORE 标志新建空环境，最终报 No module named pytest。
+    """
+    proj = _mk_project(tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "pipenv")
+    seen = {}
+
+    def fake_run(cmd, *a, **kw):
+        seen["env"] = kw.get("env")
+        return FakeResult(stdout="")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    assert cli._project_venv_path(str(proj)) is None
+    assert seen["env"]["PIPENV_IGNORE_VIRTUALENVS"] == "1"
+
+
+def test_shell_without_pipenv_exits_cleanly(tmp_path, monkeypatch, capsys):
+    """没装 pipenv 时不能把 None 交给 subprocess（TypeError），要给安装命令"""
+    proj = _mk_project(tmp_path, with_pipfile=False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_shell(SimpleNamespace(target=str(proj)))
+    assert "pipenv" in str(exc.value)
+    assert "pip install pipenv" in str(exc.value)
+    assert not (proj / "Pipfile").exists(), "没 pipenv 时不该先写出半成品 Pipfile"
+
+
+def test_install_reports_failure_in_exit_code(monkeypatch):
+    """任一组件安装失败都要体现在退出码上，否则 CI 里「失败」看起来像成功"""
+    from just_go import cli as _cli
+
+    monkeypatch.setattr(_cli, "_install_playwright", lambda: 0)
+    monkeypatch.setattr(_cli, "_install_allure", lambda version=None: 1)
+    monkeypatch.setattr(_cli, "_install_record", lambda version=None: 0)
+    assert _cli.cmd_install(_Args("all")) == 1
+
+    monkeypatch.setattr(_cli, "_install_allure", lambda version=None: 0)
+    assert _cli.cmd_install(_Args("all")) == 0
+
+
+def test_worker_count_accepts_auto(monkeypatch):
+    """-n auto 是 xdist 原生写法，不能报「必须是整数」"""
+    assert cli._parse_worker_count("auto") is None
+    assert cli._parse_worker_count("logical") is None
+    assert cli._parse_worker_count("4") == 4
+    assert cli._parse_worker_count("") == 0
+    assert cli._parse_worker_count("1") == 0, "1 等价于串行，统一成 0"
+    with pytest.raises(SystemExit):
+        cli._parse_worker_count("abc")
+    with pytest.raises(SystemExit):
+        cli._parse_worker_count("-3"), "负数会被 xdist 静默当成串行，必须拒绝"

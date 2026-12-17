@@ -724,6 +724,16 @@ class TestSessionCleanup:
 class TestRequireBrowserPath:
     """浏览器路径预检：配了却不存在要开跑前退出，留空则放行"""
 
+    @pytest.fixture(autouse=True)
+    def _restore_browser_path(self):
+        """赋值会写进 _assigned 并影响后续 reload，测完必须撤销"""
+        from just_go._internal.plugin import config
+
+        try:
+            yield
+        finally:
+            del config.framework.browser_path
+
     def _set(self, value):
         from just_go._internal.plugin import config
 
@@ -800,3 +810,132 @@ class TestRequireBrowserPath:
         monkeypatch.setattr(plugin, "_CHROME_CANDIDATES", (str(real), r"C:\nope\chrome.exe"))
         found = plugin._find_browser_candidates()
         assert found == [str(real)]
+
+
+class TestBrowserPathConsistency:
+    """预检与实际 launch 必须用同一套展开逻辑（0.4.7 的遗留问题）"""
+
+    @pytest.fixture(autouse=True)
+    def _restore_browser_path(self):
+        from just_go._internal.plugin import config
+
+        try:
+            yield
+        finally:
+            del config.framework.browser_path
+
+    def _set(self, value):
+        from just_go._internal.plugin import config
+
+        config.framework.browser_path = value
+
+    def test_env_var_reaches_launch_executable_path(self, monkeypatch, tmp_path):
+        """预检能过，launch 时也必须拿到展开后的路径
+
+        旧实现预检展开 %VAR%，launch 却把原文塞进 executable_path，
+        于是预检通过、每条用例 setup 各报一次 executable doesn't exist。
+        """
+        import just_go._internal.plugin as plugin
+
+        exe = tmp_path / "chrome.exe"
+        exe.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("JUSTGO_BROWSER_FOR_TEST", str(tmp_path))
+        self._set("%JUSTGO_BROWSER_FOR_TEST%" + os.sep + "chrome.exe")
+        try:
+            plugin._require_browser_path()
+            setup = plugin._page_setup()
+            assert setup["launch"]["executable_path"] == str(exe)
+        finally:
+            self._set("")
+
+    def test_tilde_is_expanded_for_launch(self, monkeypatch, tmp_path):
+        import just_go._internal.plugin as plugin
+
+        exe = tmp_path / "chrome.exe"
+        exe.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        self._set("~" + os.sep + "chrome.exe")
+        try:
+            plugin._require_browser_path()
+            assert plugin._page_setup()["launch"]["executable_path"] == str(exe)
+        finally:
+            self._set("")
+
+    def test_empty_config_keeps_playwright_browser(self):
+        import just_go._internal.plugin as plugin
+
+        self._set("")
+        setup = plugin._page_setup()
+        assert "executable_path" not in setup["launch"]
+
+
+class TestTagDataLoadedInWorkers:
+    """tag 数据必须在 worker 里也加载，否则并行时「跳过原因」与 --tag 筛选全失效"""
+
+    def test_sessionstart_loads_tags_for_worker(self, monkeypatch):
+        import just_go._internal.plugin as plugin
+
+        loaded = []
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+        monkeypatch.setattr(plugin, "_require_browser_path", lambda: None)
+        monkeypatch.setattr(
+            plugin.parse_tag, "load_all_test_tags", lambda session: loaded.append(session)
+        )
+        plugin.pytest_sessionstart(object())
+        assert loaded, "worker 进程也必须加载 tag CSV（收集在 worker 侧执行）"
+
+
+class TestAllureMarkersWithoutPlugin:
+    """没装 allure-pytest 时，tag 标签不能把收集阶段打成 INTERNALERROR"""
+
+    def test_add_mark_skips_non_marker_results(self, monkeypatch):
+        """allure.severity() 在缺 allure-pytest 时返回普通函数，add_marker 会 ValueError"""
+        import just_go._internal.tools as tools
+
+        added = []
+
+        class Item:
+            def add_marker(self, marker):
+                if not hasattr(marker, "name") and not isinstance(marker, str):
+                    raise ValueError("is not a string or pytest.mark.* Marker")
+                added.append(marker)
+
+        class Config:
+            def addinivalue_line(self, *a):
+                pass
+
+        import warnings
+
+        reports = tools.GenerateReport()
+        tags = {"用例级别": "L1", "测试分类": "登录", "用例ID": "1"}
+        with warnings.catch_warnings():
+            # 用例级别会注册成 pytest.mark.L1，该测试没走真实 config，忽略未知标记告警
+            warnings.simplefilter("ignore")
+            reports.add_mark(Item(), Config(), tags)  # 不抛异常即可
+
+    def test_marker_decorator_is_kept(self):
+        """装了 allure-pytest 时 severity()/epic() 返回 MarkDecorator，不能因为
+        只认 Mark 就把它丢掉（那会让报告里的等级与分类标签全消失）"""
+        from _pytest.mark.structures import MarkDecorator
+
+        import just_go._internal.tools as tools
+
+        added = []
+
+        class Item:
+            def add_marker(self, marker):
+                from _pytest.mark.structures import Mark
+                from _pytest.mark.structures import MarkDecorator as MD
+
+                assert isinstance(marker, (Mark, MD, str))
+                added.append(marker)
+
+        class Config:
+            def addinivalue_line(self, *a):
+                pass
+
+        reports = tools.GenerateReport()
+        reports.add_mark(Item(), Config(), {"用例级别": "L1", "测试分类": "登录"})
+        assert added, "allure 标记不能被过滤掉"
+        assert any(isinstance(m, MarkDecorator) for m in added)

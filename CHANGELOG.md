@@ -3,6 +3,80 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 版本号递增规则：修复 `x.y.patch+1`，新功能 `x.minor+1`，不兼容变更 `major+1`。
 
+## [0.4.8] - 2026-12-17
+
+### 修复
+- **并行执行时 tag 机制整体失效（`--tag` 不生效、`跳过原因` 被忽略、报告缺等级/分类）**：
+  `pytest_sessionstart` 在 worker 里直接 return，前提是「主进程已完成收集」。实际
+  xdist 的收集与 `pytest_collection_modifyitems` 都在 **worker** 里执行，主进程不进
+  该 hook，于是 worker 的 tag 缓存恒为空，并行时全部用例照跑。表现为「配了
+  `parallel` 再 `--tag 用例ID`，本该只跑 1 条，实际跑全部」。现在每个进程都加载
+  tag CSV（体积很小），并在每次会话开始时清空缓存。
+- **`config.ini` 里写 `%VAR%` 会让整个 CLI 崩溃**：默认 `ConfigParser` 带插值器，
+  `browser_path = %LOCALAPPDATA%\...`、`report_name = 覆盖率 90%` 都会在读文件时抛
+  `InterpolationSyntaxError`，连 `just-go -h` 都起不来（0.4.6 的 `_expand_env` 根本
+  走不到）。改为 `interpolation=None`，`%VAR%` 由框架自己展开。
+- **数字配置项留空或带行内注释会让进程起不来**：`parallel =` / `parallel = 6 ; 并行数`
+  原本直接 `ValueError`。现在数字项留空按 0 处理，并剥离行内注释（仅前置空白的
+  `#` / `;`，`a;b` 与 URL 片段不受影响）；非法值报带节/项名的 `ConfigError`。
+- **`browser_path` 预检通过、真正 launch 却仍失败**：预检展开 `%VAR%` / `~`，
+  `_page_setup` 却把配置原文塞进 `executable_path`，于是「预检 OK → 每条用例
+  setup 各报一次 executable doesn't exist」。两处改用同一个 `_resolve_browser_path()`。
+- **当前 shell 激活了别的项目虚拟环境时，`just-go run` 用错解释器**：
+  `pipenv --venv` 在 `VIRTUAL_ENV` 存在时会直接返回那个环境，而探测时没带
+  `PIPENV_IGNORE_VIRTUALENVS`（`cmd_run` 是探测之后才设的）。结果是打印「使用项目
+  虚拟环境：<别的项目>」并报 `No module named pytest`。探测统一带 IGNORE 标志。
+- **切标签页后子页面对象仍操作旧标签页**：`switch_to_latest_tab()` 只改
+  `PageExport.page`，`page.login_page.xxx` 仍绑在旧页上（元素动作静默落在旧标签页）。
+  新增 `switch_to_page()` 统一切换并改绑子页面对象，模板的两个切换方法都走它。
+- **`page.api` 的自定义配置在切标签时被冲掉 / `wait_auth` 永远等不到**：
+  `ensure_api` 用 `_auth_context` 判断是否重建，而手工构造的 `APIRequest` 该字段恒为
+  None，于是每次切标签都把自定义 `base_url`/headers 换掉；`refresh_api` 与懒创建
+  调 `bind_auth` 时漏传 `page=`，`wait_auth` 只能 sleep（同步 Playwright 不派发
+  事件），必然返回 False。改为记录本对象的绑定关系，并统一传 `page=`。
+- **`intercept_response` 的监听泄漏**：注册在旧 page、`finally` 却从重新读取的
+  `obj.page` 上移除；被测方法一旦切标签，旧标签页的 `response` 监听永久残留。
+- **链式 Element 丢失定位条件**：`page.iframe.nth(1)` 的 `selector` 仍是
+  `iframe.list`，`switch_to_frame()` 会进第一个 iframe。现在从原生 Locator 取完整
+  表达式（`iframe.list >> nth=1`）。
+- **断言传选择器字符串直接报 `Unsupported type: <class 'str'>`**：文档承诺
+  `page.assert_visible("#login-btn")` 可用，但 `expect()` 没有字符串分支。现在
+  `SyncAssert` / `AsyncAssert` 可绑定 page 并把字符串转成 Locator（模板 `Asserts`
+  已改为传 page）。
+- **`Request.set_proxy(https=...)` 会清空整个 proxies**：只传 https 时走 else 分支把
+  代理清空，请求绕过代理直连；现在保留已有配置，两者都不传才表示清空。
+- **`resp.headers` 大小写敏感**：Playwright 返回全小写键，
+  `resp.headers["Content-Type"]` 会 KeyError；改为大小写不敏感映射。
+- **`params` 传二元组序列时被静默丢弃**：Playwright 的 `params=` 只认 dict/str，
+  `[("a","1"),("a","2")]` 这种 requests 写法一个参数都不发。改为框架自己拼查询串。
+- **鉴权头按 `startswith` 判同源**：`base=http://10.1.1.1` 时 `http://10.1.1.10` 也会
+  命中，别的服务的 token 被抓进本服务请求。改为比较 scheme+host+port。
+- **`config.api.timeout` / `retry_times` 构造时读死**：运行时项在用例里改完不生效。
+  未显式指定时每次请求现读配置。
+- **极小的正超时被截成 0**：`timeout=0.0005` 经 `int()` 变 0，在 Playwright 里表示
+  「不超时」，语义完全反了；现在向上取整到 1ms。
+- **`just-go shell` 在没装 pipenv 时 `TypeError` 崩溃**：重构时删掉了检查，
+  `subprocess.call([None, ...])` 直接抛错。现在给出安装命令后退出。
+- **`just-go install` 永远返回 0**：组件全部失败也打印「安装检查完成」。现在任一
+  组件失败即返回 1。
+- **`-n auto` 不被支持**：`auto` / `logical` 是 xdist 原生写法，CLI 原本报「必须是
+  整数」；`is_parallel()` 也识别不了。两处已支持。
+- **未装 `allure-pytest` 时启用 tag 的项目收集阶段 `INTERNALERROR`**：
+  `allure.severity()` 此时返回普通函数，`item.add_marker(函数)` 抛 `ValueError`。
+  现在只添加真正的 pytest Marker，缺失时静默跳过。
+- **重载配置时旧项目的自定义节残留**：从含 `[custom]` 的目录切到别的项目后，
+  `config.has_section("custom")` 仍为 True。
+- **`pathlib.Path` 上传路径未脱敏**：同一份文件传 `Path` 会在日志里打全路径，传
+  `str` 只显示文件名。
+- **`CaseControl` 基类豁免按整条模块路径做子串判断**：`cases/base_case/test_login_1.py`
+  的命名校验被整个跳过。改为只看文件名。
+
+### 测试
+- 新增 36 项回归测试，覆盖上述每一条：并行下的 tag 加载与 `--tag` 筛选、`%VAR%` /
+  留空 / 行内注释解析、预检与 launch 路径一致、venv 探测、切标签改绑与监听移除、
+  链式 selector、断言字符串 locator、代理/响应头/params/同源/超时、`install`
+  退出码、`CaseControl` 文件名判断等。
+
 ## [0.4.7] - 2026-12-17
 
 ### 修复
